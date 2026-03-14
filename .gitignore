@@ -41,6 +41,8 @@ Mobile_camera/android/local.properties
 # Generated datasets, captures, reports, and logs
 Desktop_Laser_scanner/LaserScannerDatasets/
 Desktop_Laser_scanner/record.txt
+Desktop_Laser_scanner/Linux/build/
+Desktop_Laser_scanner/Windows/build/
 codereport.md
 laser_line_extraction_report.txt
 Mobile_camera/report.txt

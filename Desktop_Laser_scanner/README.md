@@ -1,4 +1,4 @@
-﻿# LaserScannerControl (v1)
+﻿# Desktop_Laser_scanner
 
 Desktop app for DIY laser-line 3D scanner **Step 1**:
 - camera preview
@@ -16,47 +16,50 @@ Desktop app for DIY laser-line 3D scanner **Step 1**:
 
 ## Project Structure
 ```text
-LaserScannerControl/
+Desktop_Laser_scanner/
   app/
-    __init__.py
-    main.py
-    ui.py
-    camera.py
-    session.py
-    calibration.py
-    utils.py
-  tools/
+  checkerboard_generator/
     generate_checkerboard.py
   assets/
     calibration/
+  firmware/
+    ESP32_ScannerController/
+  Linux/
+    README.md
+    setup_linux.sh
+  Windows/
+    README.md
+    setup_windows.ps1
   requirements.txt
-  record.txt
   README.md
 ```
 
-## Setup (Linux / Windows)
+Shared folders:
+- `app/`, `firmware/`, `checkerboard_generator/`, `requirements.txt` are cross-platform.
+- `Linux/` contains Linux-specific bootstrap helpers.
+- `Windows/` contains Windows-specific bootstrap helpers.
 
-1. Create and activate a virtual environment:
+## Setup
+
+### Linux
 ```bash
-cd LaserScannerControl
-python -m venv .venv
-source .venv/bin/activate
+cd Desktop_Laser_scanner
+./Linux/setup_linux.sh
 ```
 
-Windows PowerShell:
+### Windows PowerShell
 ```powershell
-cd LaserScannerControl
-python -m venv .venv
+cd Desktop_Laser_scanner
+.\Windows\setup_windows.ps1
 .\.venv\Scripts\Activate.ps1
 ```
 
-2. Install dependencies:
+Manual install on either OS:
 ```bash
+cd Desktop_Laser_scanner
+python -m venv .venv
+source .venv/bin/activate
 pip install -r requirements.txt
-```
-
-3. Run app:
-```bash
 python -m app.main
 ```
 
