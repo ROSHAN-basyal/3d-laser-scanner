@@ -1,0 +1,24 @@
+{
+  "inner_corners": {
+    "cols": 9,
+    "rows": 6
+  },
+  "square_size_mm": 25.0,
+  "dpi_reference": 300,
+  "pixels_per_mm": 11.811023622047244,
+  "square_size_px": 295,
+  "margin_mm": 8.0,
+  "margin_px": 94,
+  "board_pixels": {
+    "width": 2950,
+    "height": 2065
+  },
+  "canvas_pixels": {
+    "width": 3138,
+    "height": 2253
+  },
+  "board_size_mm": {
+    "width": 250.0,
+    "height": 175.0
+  }
+}

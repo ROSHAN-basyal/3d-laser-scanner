@@ -1,0 +1,641 @@
+LaserScannerControl - Change Record
+===================================
+
+Date: 2026-02-02
+
+[1] Project Initialization
+- Created new desktop app folder: LaserScannerControl
+- Selected stack: Python + PySide6 + OpenCV (preferred option)
+
+[2] Core Application Modules Added
+- app/main.py: entrypoint and QApplication bootstrap
+- app/ui.py: full desktop UI with preview, controls, status bar, shortcuts
+- app/camera.py: OpenCV VideoCapture wrapper for webcam and IP stream
+- app/session.py: dataset/session folder creation + session.json metadata updates
+- app/utils.py: frame conversion and utility helpers
+
+[3] Features Implemented
+- Live camera preview panel
+- Camera source switching (Local Webcam / IP Camera URL)
+- Connect and disconnect workflow with graceful failure handling
+- Session start workflow with auto-created dataset folders
+- Frame capture to PNG/JPG with running capture count
+- Spacebar shortcut for capture
+- FPS and resolution display
+
+[4] Documentation and Dependencies
+- README.md with setup/run instructions for Windows 10/11
+- requirements.txt with pinned minimum dependencies
+
+[5] Verification
+- Python syntax compilation check executed for app package
+- Session pipeline smoke test executed (`start_session` + `capture_frame`) with synthetic frame
+- Local dependency probe: `PySide6` not yet installed in current interpreter (install via requirements.txt)
+- Requirements checklist reviewed against requested scope
+
+[6] Requirement Audit (User Scope)
+- [PASS] Option A stack used: Python + PySide6 + OpenCV
+- [PASS] No point-cloud / triangulation implementation added
+- [PASS] No ESP32 / motor / laser hardware control implementation added
+- [PASS] UI includes preview, source controls, session controls, capture controls, preview stats, status bar
+- [PASS] Session pipeline writes `LaserScannerDatasets/<YYYY-MM-DD>/<session_id>/images` + `session.json`
+- [PASS] `session.json` fields present: session_id, start_time, camera_source_type, camera_source_value, resolution, image_format, captured_count
+- [PASS] Spacebar shortcut wired to frame capture with safety checks
+
+[7] File Tree Snapshot
+LaserScannerControl/
+  app/
+    __init__.py
+    main.py
+    ui.py
+    camera.py
+    session.py
+    utils.py
+  assets/
+    .gitkeep
+  .gitignore
+  README.md
+  requirements.txt
+  record.txt
+
+[8] UI Stability Fix
+- Fixed preview scaling behavior that could cause apparent zoom/growth while streaming.
+- Updated preview label sizing policy to avoid geometry feedback from incoming pixmaps.
+- Added centralized preview render helper using `contentsRect()` for stable scaling.
+
+[9] Capture Orientation + Focus Control
+- Added capture-time rotation option: `Rotate capture 90deg CCW` (default ON).
+- Implemented software-side 90deg CCW rotation before saving image files.
+- Added autofocus lock checkbox in camera controls (`Lock autofocus (webcam)`).
+- Implemented best-effort autofocus lock/unlock via OpenCV `CAP_PROP_AUTOFOCUS` for local webcams.
+- Added graceful status messages when autofocus control is unavailable or unsupported.
+
+[10] Rotated Preview + Checkerboard Tool
+- Preview now uses the same 90deg CCW orientation toggle so on-screen view matches captured output.
+- Session resolution metadata now respects rotated orientation when enabled.
+- Added `tools/generate_checkerboard.py` to generate calibration board with OpenCV.
+- Default generator target: 9x6 inner corners, 25 mm squares (configurable by CLI args).
+- Generated calibration files: `assets/calibration/checkerboard_9x6_inner_25mm.png` and matching `.json`.
+
+[11] Flutter Camera Module Integration Fix
+- Root cause identified: desktop app attempted OpenCV stream open against Flutter base URL (`:8088`), which is HTTP API, not MJPEG `/video`.
+- Added auto-detection fallback in `app/camera.py`: if OpenCV stream fails, check Flutter API via `/status`.
+- Added HTTP camera mode support:
+  - Preview via `GET /preview`
+  - Deterministic capture via `POST /capture` (desktop saves returned JPEG into dataset pipeline)
+- Updated capture workflow in `app/ui.py` to use remote on-demand capture in HTTP mode.
+- Adjusted preview timer and retry behavior for HTTP mode stability.
+- Verified integration by connecting to phone base URL `http://192.168.1.64:8088`, preview fetch, and remote capture decode.
+
+[12] UI Redesign + PC-Side Remote Camera Controls
+- Rebuilt desktop UI with structured navigation tabs:
+  - Connection
+  - Session & Capture
+  - Remote Camera
+- Added persistent startup preferences via `QSettings` (source type, URL, project root, image format, capture toggles).
+- Added PC-side remote camera controls routed to Flutter app endpoints:
+  - AF once
+  - Focus lock
+  - Exposure lock
+  - Exposure compensation offset
+  - White balance lock
+  - Laser scan preset
+- Added remote status refresh and richer header badges for connection mode/readiness.
+
+[13] Camera System Bugfixes Follow-up
+- Added remote status mapping for exposure range (`minOffset`, `maxOffset`) to drive PC slider limits.
+- Updated IP connect fallback and control routing to reduce “could not open source” failures with Flutter base URL.
+- Added explicit note + flow for Flutter API mode (`/status`, `/preview`, `/capture`, `/control/*`).
+
+[14] Calibration FOV Control (Zoom/Lens) - Checkerboard Clipping Fix
+- Problem tracked: calibration failed when checkerboard inner-corner grid was clipped in-frame; phone stock app could fit board only at ~0.6x wide FOV.
+- Added PC-side remote zoom and camera/lens controls in `app/ui.py`:
+  - zoom slider + 0.6x/1.0x/2.0x presets
+  - remote camera dropdown sourced from Flutter `/status` camera list
+  - Calibration FOV Preset button (tries 0.6x, then ultra-wide camera fallback, then AF/focus lock/exposure lock/WB lock)
+- Added dedicated `Calibration` tab with explicit rule:
+  - full expected inner-corner pattern must be visible
+  - clipped boards are rejected
+- Added remote command wrappers in `app/camera.py`:
+  - `remote_set_zoom(...)` -> `POST /control/zoom`
+  - `remote_set_camera(...)` -> `POST /control/camera`
+- Added robust warning flow when device cannot achieve wide enough FOV:
+  - instructs moving board farther or using smaller checkerboard print.
+
+[15] Flutter Native CameraX Compatibility Update
+- Linked desktop remote-camera workflow with Flutter native CameraX zoom/capture path.
+- Confirmed desktop control endpoints remain compatible with upgraded phone module:
+  - `GET /status`
+  - `GET /preview`
+  - `POST /capture`
+  - `POST /control/zoom`
+  - `POST /control/camera`
+- Added project record note for calibration blocker:
+  full checkerboard inner-corner visibility is mandatory; clipped boards are invalid.
+- Tracked fallback behavior now reported by phone module when 0.6x is unavailable:
+  move camera farther back or use a smaller calibration board.
+
+[16] Calibration Method Implemented - Switch to 8x6 squares (7x5 inner corners)
+- Context/rationale documented: original 0.6x ultra-wide calibration requirement was dropped due to device/API limitations on Nothing CMF Phone 2 Pro (Android 16).
+- New calibration board baseline set to 8x6 printed squares, i.e. 7x5 inner corners (cols x rows); square size remains configurable (default 28.0 mm).
+- Added full internal camera calibration workflow in desktop app (`app/calibration.py` + `app/ui.py` wiring):
+  - Start calibration session under active dataset session
+  - Capture calibration frames (single + auto N frames with settle delay)
+  - Robust chessboard detection (`findChessboardCornersSB` fallback to `findChessboardCorners`)
+  - Strict accept/reject policy: only exact expected pattern accepted; mismatch/partial marked INVALID
+  - Annotated overlays and detection log generation
+  - OpenCV `calibrateCamera` intrinsics/distortion solving + reprojection metrics
+  - Validation report with quality guidance and coverage warning
+  - Save/load/clear calibration support
+- Calibration artifacts now stored per session under:
+  - `calibration/images`, `calibration/annotated`, `calibration/detect_log.csv`, `calibration/calibration.json`, `calibration/calibration.npz`
+- Reusable calibration cache added under:
+  - `LaserScannerDatasets/_calibration_cache/<camera_source_hash>/`
+- Camera identity matching implemented (source + resolution + orientation) to support internal-calibration reuse/skip logic.
+- Session UI updated with scan-start gating:
+  - check for matching internal calibration
+  - warning + proceed-anyway override if missing
+  - external calibration skip placeholder flag retained.
+- Session metadata now stores scan calibration flags (`internal_calibration_status`, `internal_calibration_match_path`, `external_calibration_skipped`) in `session.json`.
+- Calibration instructions panel added for capture best practices; laser-off note enforced for calibration stage.
+
+[17] Calibration UX + Performance Upgrade (Auto Session + Background Processing + Camera-State Reuse)
+- Calibration start flow improved: `Start Calibration Session` now auto-creates a dataset session if missing, so user no longer has to switch tabs first.
+- Added asynchronous calibration image analysis pipeline in desktop UI:
+  - frame captures are queued to a thread pool
+  - chessboard detection/annotation runs in worker threads
+  - UI remains responsive during manual and auto-capture sequences
+  - pending-job indicator added to calibration counters and run-gating
+- Added backlog protection and solver guard:
+  - calibration solve waits until pending frame-processing jobs are complete.
+- Added deterministic camera-lock preset on calibration start (remote HTTP mode):
+  - AF once
+  - focus lock
+  - exposure lock
+  - white-balance lock (best effort)
+  - stable exposure offset command
+- Calibration state traceability improved:
+  - current camera-control lock state is recorded into calibration identity metadata
+  - when loading an existing calibration, app can re-apply saved camera-control state to remote camera.
+
+[15] ESP32 Integration + Automatic Calibration/Capture Orchestrator
+- Added serial protocol layer in `app/esp.py` (line-based ASCII, 115200):
+  - command/response handling with timeout, retries via bounded waits, ERR parsing, DONE STEP handshake
+  - commands implemented: PING/HELLO/STATUS, SET_MICROSTEP, SET_DIR, STEP, LASER/LASERS, BUZZ, LED,
+    ENABLE_MOTOR, SLEEP_MOTOR, RESET_DRIVER, ABORT
+  - safe defaults on disconnect/abort: lasers OFF, motor disable
+- Added automation state-machine in `app/orchestrator.py`:
+  - Auto Camera Calibration sequence (step -> settle -> capture -> validity check -> corrective rotation loop)
+  - Auto Laser Capture sequence (step -> settle -> lasers ON -> capture -> lasers OFF)
+  - Auto Scan sequence (step -> settle -> lasers ON -> capture -> lasers OFF)
+  - non-blocking background execution with Qt signals for log/progress/state/finished
+- Updated desktop UI in `app/ui.py` with new top-level tab `ESP & Automation`:
+  - serial connect/disconnect + COM refresh
+  - motor/laser settings
+  - automation controls: start auto camera calibration, start auto laser capture, start auto scan, stop/abort
+  - live automation log (last 200 lines), progress, sequence status, readiness badges
+- Automation integration details:
+  - deterministic handshake enforced for STEP (`DONE STEP` required before proceeding)
+  - lasers are applied only after motor settle window in orchestrated loops
+- calibration auto-correction heuristic rotates direction by board centroid offset and bounded retry attempts
+
+[16] Dataset Directory + Session Overhaul
+- Removed Camera tab dataset session UI and SessionManager backend
+- Added app/paths.py for dataset roots and safe naming
+- Calibration sessions stored in LaserScannerDatasets/Calibration_Dataset/<name> (popup name, no overwrite)
+- Scan sessions stored in LaserScannerDatasets/Scan_Sessions/<name> with calibration reference in scan.json
+- 3D Calculation loads scan folder from Scan_Sessions and auto-resolves calibration reference
+- Point cloud output written to output_Point_cloud with temp swap replacement on re-generate
+- Abort confirmation deletes current calibration/scan session folder
+- ESP ports refresh with COM6 default and auto-rescan on ESP tab
+- Added firmware sketch for manual upload:
+  - `firmware/ESP32_ScannerController/ESP32_ScannerController.ino`
+  - includes provided pin map, A4988 microstep table, busy/abort handling, STATUS, safe laser defaults
+- Dependency update:
+  - added `pyserial>=3.5` to `requirements.txt`
+
+[18] Retouch + Deep Rework (UI Stability / ESP Settings / 3D Scan Gating)
+- Removed UI and trigger path for **Start Auto Calibration** to prevent freeze-prone automation entry from the desktop flow.
+- Renamed tab from **ESP & Automation** to **ESP settings** and converted it into a manual hardware test bench:
+  - serial connect/disconnect/status
+  - microstep/direction/pulse/settle controls
+  - STEP N + 1 rev CW/CCW controls
+  - motor enable/disable, sleep on/off, reset driver
+  - laser1/laser2 on-off + blink test, buzzer test, LED on-off
+- Reworked workspace tabs to: **Camera / Calibration / ESP settings / 3D Scan**.
+- Moved **Capture** controls into the **Camera** tab and removed prior scan-check style group from old session capture flow.
+- Reworked **3D Scan** as the main scanning workspace:
+  - requires loading a **FULL calibration bundle** (camera + laser) before scan start
+  - view-only loaded calibration summary in UI
+  - start sequence now runs pre-flight: laser test, buzzer test, 1 rev CW, 1s pause, 1 rev CCW
+  - post pre-flight proceed prompts: confirm + place-object prompt, then scan loop runs
+  - scan loop: rotate -> laser on -> capture -> repeat until full range complete
+  - stop/abort path calls safe shutdown behavior (abort command / lasers off / motor disable flow)
+- Reworked **Calibration** tab:
+  - no “load calibration for scan” control inside calibration tab
+  - keeps camera calibration workflow
+  - adds laser calibration dataset workflow (placeholder metadata for plane parameters)
+  - adds bundle operations: camera-only, laser-only, full, stitch, swap-camera, swap-laser
+  - adds **Edit calibration** (save as copy)
+  - adds simple vs advanced calibration view
+- Added calibration bundle persistence via `app/calibration_store.py` with type metadata:
+  - `camera-only`, `laser-only`, `full`
+  - supports stitch/swap/edit-copy workflows
+  - **only full** bundles are accepted in 3D Scan load flow.
+
+[19] ESP Settings UI Simplification (Toggle-based Loads + Full Test)
+- Reworked ESP load controls to be simpler and less button-heavy:
+  - replaced separate ON/OFF buttons for Laser1, Laser2, and LED with toggle switches.
+  - added `Both Lasers (priority)` master toggle; when enabled, individual laser toggles are overridden/disabled.
+- Added new **Full Test** action in ESP settings:
+  1) ~1 second motor CW run
+  2) 1 second stop
+  3) ~1 second motor CCW run
+  4) buzzer for 0.8 seconds
+  5) laser1+laser2 ON for 2 seconds
+  6) all loads turned OFF safely (lasers/LED/motor)
+- Updated async ESP command queue to support optional completion callbacks so UI toggles can be synchronized after scripted actions.
+
+[20] Calibration Tab Step-wise Workflow + Laser Hold Behavior
+- Camera Calibration group now follows a strict staged flow to avoid user confusion:
+  - initially only `Start Calibration Session` is enabled
+  - after start, only `Capture Calibration Frame` + `Abort Camera Capture` are enabled
+  - after required sample count is reached, only `Run Camera Calibration` is enabled
+  - after solve, only validation/save stage is enabled (with restart available after save)
+- Added required-samples controls and live progress labels for both camera and laser calibration captures.
+- Added explicit abort actions for both camera and laser calibration capture flows.
+- Laser Calibration group now keeps selected laser(s) ON continuously after `Start Laser Calibration Set` and keeps them ON until:
+  - required laser dataset size is reached, or
+  - user aborts laser capture.
+- Laser outputs are now forced OFF on finalize/abort paths for safe shutdown.
+
+[21] Unified Calibration + Dataset Naming Cleanup + UI Stability Pass
+- Removed remaining legacy calibration-bundle code paths from `app/ui.py` that were causing broken load behavior and confusion.
+- Calibration load picker now targets `LaserScannerDatasets/calibration_sessions/**/outputs/*.json` and accepts only `type=full` outputs.
+- Enforced unified full-calibration workflow in UI:
+  - Stage order: start session -> camera capture -> laser capture -> run full calibration -> validate/save.
+  - Controls are stage-gated to reduce accidental clicks and freeze-prone paths.
+- Kept laser calibration behavior deterministic: selected laser(s) remain ON for the whole laser-capture stage and turn OFF on complete/abort.
+- Added/retained naming controls for both dataset types with sanitization (spaces replaced by `_`):
+  - 3D scan session name
+  - calibration session name
+  - calibration output name
+- Updated storage layout to two dataset families only:
+  - `LaserScannerDatasets/scan_sessions/...`
+  - `LaserScannerDatasets/calibration_sessions/...`
+- Implemented cleanup-on-save for calibration media:
+  - camera raw/annotated images and laser calibration images are deleted after successful full calibration save.
+- Purged previously captured legacy datasets and re-initialized clean dataset roots.
+- UI readability pass completed with scrollable tab containers and simplified calibration layout integration.
+
+[22] Unified Full Calibration Module (Camera + Laser Plane + Turntable Axis)
+- Implemented a single-file calibration engine in `app/full_calibration.py` with explicit state machine:
+  `CAPTURE_CAMERA -> RUN_CAMERA_CAL -> CAPTURE_LASER -> RUN_LASER_CAL -> CAPTURE_AXIS -> RUN_AXIS_CAL -> READY_TO_SAVE -> SAVED`.
+- Added strict valid-sample gating per phase (camera / laser / axis); next phase unlocks only after required valid count.
+- Camera calibration (intrinsics) now stores: `cameraMatrix`, `distCoeffs`, reprojection metrics, and optional pose vectors.
+- Laser plane calibration implemented end-to-end:
+  checkerboard pose via PnP, stripe extraction, ray-board intersection, global 3D plane fit (SVD), residual RMS.
+- Turntable axis calibration implemented end-to-end (manual rotation capture):
+  board-origin trajectory from PnP, best-fit plane, 2D circle fit on projected points, axis point+direction and residuals.
+- UI wiring in `app/ui.py` now drives the unified flow and keeps calibration work non-blocking via worker futures.
+- Full bundle save now writes under:
+  `LaserScannerDatasets/_calibrations/<name_sanitized>/`
+  with `calibration.json`, `calibration.npz`, `summary.txt`.
+- Added full-bundle load gating for scan: bundle must include camera + laser + axis (`axis.available=true`).
+- Added delete policy toggle (default ON): remove calibration captures after successful save; otherwise keep captures/annotated in output.
+
+[23] 3D Scan Gating Fix + Scan Metadata + Point Cloud Pipeline
+- Fixed 3D Scan Start gating bug by adding explicit full-calibration validation state and banner-driven requirements in `app/ui.py`.
+- Start Scan now unlocks when a loaded calibration is valid FULL (camera intrinsics + laser plane + axis available).
+- Added robust calibration loader behavior:
+  - accepts either selected `calibration.json` or calibration folder containing `calibration.json`
+  - displays view-only summary for camera/laser/axis/meta
+  - blocks on rotate-setting mismatch, warns on resolution/hash mismatch, and requests confirmation on warnings.
+- Added scan-start prerequisite banner/status messaging for missing requirements (camera/ESP/session/calibration/state).
+- Extended scan setup and workflow:
+  - step mode (`Steps per frame` / `Frames per revolution`)
+  - maintained pre-flight sequence before actual capture
+  - capture retries for remote `/capture` (3 attempts with backoff)
+  - safe abort/error shutdown (lasers OFF, motor disable).
+- Implemented scan session metadata output (`scan.json`) under active scan session folder with:
+  - calibration reference path + SHA256
+  - scan settings, exact computed angle per frame, frame timestamps
+  - camera info, ESP status snapshot, completed flag.
+- Added point cloud generation module `app/point_cloud.py` (non-blocking worker flow via existing scan worker queue):
+  - laser stripe extraction (HSV + adaptive red fallback + morphology + centroid centerline)
+  - triangulation by camera-ray and laser-plane intersection
+  - axis-based rotation merge into common object frame
+  - filtering (radius outlier + optional voxel downsample)
+  - exports `outputs/point_cloud.ply` (required) and optional `point_cloud.xyz`
+  - writes `outputs/report.json` with processing statistics and per-frame quality
+  - optional stripe debug overlays and optional raw-image cleanup after successful export.
+
+[24] Robust Stripe Extraction + 3D Calculation Tab Rework
+- Added robust stripe isolation pipeline in `app/point_cloud.py`:
+  - dual-frame support (laser ON minus laser OFF reference) with single-frame fallback
+  - HSV red masking + adaptive percentile threshold
+  - ROI masking (including bottom-ignore suppression for turntable/background)
+  - morphology cleanup, connected-component scoring, best-stripe selection
+  - centerline extraction via weighted centroid + smoothing + jump outlier rejection
+  - per-frame debug outputs and extraction metrics.
+- Added/updated batch point-cloud generation flow:
+  - per-frame stripe caching to `outputs/stripe_points/*.npy`
+  - retry/fallback extraction for weak frames; skip with structured reason when still invalid
+  - robust triangulation guards (denominator/t checks), axis rotation merge, global filtering, PLY export.
+- Added and wired a dedicated `3D Calculation` tab in `app/ui.py`:
+  - load pre-scanned dataset folder with auto `scan.json` discovery
+  - auto calibration detection from `scan.json` reference with fallback picker
+  - per-frame "Preview Extraction" with tunable parameters
+  - save tuned extraction config into `scan.json`
+  - run threaded point-cloud computation from prior dataset (no UI freeze).
+- Reworked scan capture metadata and compatibility:
+  - scan loop now supports optional dual-frame capture (`laser_off` reference + `laser_on` frame per step)
+  - stores `laser_on_filename` and `laser_off_filename` in `scan.json` frame entries (backward-compatible with legacy `filename`).
+- UI cleanup:
+  - removed stale point-cloud controls from `3D Scan` runtime flow
+  - centralized point-cloud computation controls under `3D Calculation`
+  - fixed control refresh paths to avoid dead widget references and keep tabs responsive.
+
+[25] App-wide Concurrency Refactor (UI Responsiveness / Non-blocking I/O)
+- Added centralized task infrastructure in `app/tasks.py`:
+  - `CancellationToken`
+  - `WorkerSignals` (started/progress/message/result/error/finished/cancelled)
+  - `IoWorker` (`QRunnable`) for non-blocking I/O tasks
+  - `TaskManager` for task submission, cancellation, keyed mutual exclusion, resource locks (`camera`, `esp`, `file`), and optional CPU pool wrapper.
+- Added dedicated ESP serial worker thread in `app/esp_thread.py`:
+  - all serial commands now execute on a single ESP I/O thread via queued requests
+  - prevents concurrent serial access/race conditions from UI, scan, and manual commands
+  - supports safe shutdown (`disconnect` + worker stop).
+- Refactored `app/ui.py` to remove blocking calls from the UI thread for key paths:
+  - camera connect/disconnect moved to background tasks
+  - remote status polling moved to background tasks
+  - remote control commands moved to background tasks
+  - manual frame capture moved to background task with retry + locked file write
+  - preview polling now runs as async mailbox (max 1 in-flight preview task; frame drops when behind instead of queue buildup).
+- Calibration capture path updated to avoid UI-thread camera I/O:
+  - camera/laser/axis capture now capture+validate in worker pool jobs
+  - UI only receives completion signals and updates labels/logs.
+- ESP connect/disconnect made non-blocking from UI side, with status/log updates on completion.
+- Added UI heartbeat monitor timer to detect event-loop stalls and log lag spikes.
+- Safety/coordination:
+  - added shared camera lock to avoid double camera access
+  - task gating added in control refresh to prevent conflicting operations.
+
+[26] Concurrency Unification Pass (TaskManager-first Runtime)
+- Removed legacy ad-hoc executor polling loops from `app/ui.py` and migrated runtime orchestration to `TaskManager` keyed jobs/signals.
+- Calibration pipeline now runs through a single keyed background task channel (`calibration_task`) with stage-safe UI gating and non-blocking completion callbacks.
+- ESP manual command execution now uses an ordered command queue (`esp_cmd`) with one in-flight command at a time, replacing future polling.
+- Scan workflow moved to async task stages:
+  - `scan_preflight_task` then `scan_run_task`
+  - signal-driven logs/progress updates
+  - cooperative cancel support and safe recovery to idle state.
+- Point-cloud generation from `3D Calculation` now runs as `pointcloud_task` with progress callbacks, cancellation handling, and UI-safe status updates.
+- Added interruptible sleep helper for preflight delays so abort/cancel is responsive.
+- Added async calibration preset fetch/apply path to avoid remote-camera control calls on the UI thread at calibration session start.
+
+[27] Live Preview Window + Robust Focus/WB/Exposure Locking
+- Desktop: replaced floating preview widget with dedicated Camera Preview window and control panel (AF once, focus/WB/exposure locks, zoom, status).
+- Desktop: added Focus Stability Test (20 samples/10s) using focus distance or sharpness fallback; reports PASS/FAIL.
+- Desktop: live preview/status polling moved through TaskManager; preview runs only when window is open.
+- Flutter: added native focus/exposure/WB lock endpoints via CameraX + Camera2 interop.
+- Flutter: status now reports focus state and focus distance when available; lock toggles call native controls.
+- Flutter: Live Preview now opens a dedicated screen with overlay controls and live status text.
+
+[28] Camera Lock API Hardening + Focus Lock Confirmation
+- Flutter: status now includes focus lock confirmation signal and white-balance mode in JSON.
+- Android native: focus lock now waits for AF when needed, applies manual-focus lock when supported, and reports confirmed lock state.
+- Desktop: camera control fallback treats "Unknown control command" as legacy endpoint and retries (reduces false warnings).
+[29] Stage-by-stage debug artifacts for stripe extraction and point cloud
+- Added stripe masks to extraction outputs and generated debug stage images per frame.
+- Scan sessions now write:
+  - Scan_Sessions/<session>/output/Laser_strip_Images/*.png
+  - Scan_Sessions/<session>/output/Removed_Laser_strips_Images/*.png
+- Calibration laser capture now writes stripe-only images to:
+  - Calibration_Dataset/<calibration>/output/Laser_calibration_output_Images/*.png
+- UI toggle renamed to "Save Debug Stage Images" (default ON) to control these artifacts.
+[30] Calibration raw-images retention + recompute + robust laser extraction
+- Calibration captures now always save to raw_images/ (camera/laser/axis) and are never deleted.
+- Added Load Calibration Raw Images + Recompute Calibration workflow with threaded execution and safe output replacement (output__tmp -> output).
+- Laser calibration stripe extraction now uses checkerboard hull ROI + HSV red + redness + morphology + best-component + centerline; debug outputs saved under output/Laser_calibration_output_Images/.
+- Laser plane fitting uses robust sigma-clipping and records inliers in calibration.json.
+[31] Calibration-only stripe extraction refinement validated on mobile captures
+- Upgraded laser calibration extractor to a full-board ROI reconstruction from checkerboard corners (instead of inner-corner hull only), preventing stripe truncation on tilted views.
+- Added adaptive, illumination-tolerant red-likelihood scoring (red-diff + red-ratio + HSV gates) with percentile fallback thresholds per image.
+- Added component line-consistency filtering (fitLine residual gating) and centerline outlier suppression before 3D intersection.
+- Recomputed on `Calibration_Dataset/CAL_2/raw_images/laser` and improved laser-plane residual RMS from ~4.97 mm to ~0.44 mm with stable inlier count.
+
+[32] Locus-guided calibration laser extraction + Spectrum_dial tuning controls
+- Added a calibration-only locus-guided extraction pipeline in `app/laser_segmentation.py`:
+  - Stage 1 strict seed mask (HSV red + redness/r-ratio gates)
+  - Stage 2 robust stripe locus estimation from seed centroids with gap interpolation + smoothing
+  - Stage 3 narrow ROI band around locus
+  - Stage 4 black-square recovery with relaxed red thresholds constrained by distance-to-locus
+  - Stage 5 white-square recovery using bright-core detection plus pale-red border evidence
+  - Stage 6 final centerline derivation from refined mask.
+- Introduced runtime-loaded `Spectrum_dial` config (JSON) at `LaserScannerControl/Spectrum_dial` for fast threshold/ROI tuning without code edits.
+- Wired `FullCalibrationManager` to reload and use `Spectrum_dial` for both capture-phase laser extraction and raw-image recompute.
+- Calibration UI now includes `Reload Spectrum_dial` and status display in the recompute section so tuning changes can be applied instantly.
+- Expanded calibration debug artifacts under `Calibration_Dataset/<name>/output/Laser_calibration_output_Images/`:
+  - `<frame>_stripe_only.png`
+  - `<frame>_removed_stripe.png`
+  - `<frame>_mask.png`
+  - `<frame>_overlay.png`
+- Validation run on `CAL_2` recompute succeeded with 25 camera / 20 laser / 14 axis valid frames and generated full debug stage images for all accepted laser frames.
+
+[33] Horus-reference laser-line extraction integrated into calibration workflow
+- Reworked calibration laser extraction in `app/laser_segmentation.py` to follow Horus methodology:
+  - (optional) laser-on minus laser-off background subtraction
+  - checkerboard ROI masking
+  - channel segmentation (`R (RGB)` / `Cr (YCrCb)` / `U (YUV)`)
+  - threshold -> blur -> threshold
+  - per-row peak window masking
+  - weighted centerline extraction
+  - SGF or RANSAC refinement.
+- Added practical Horus fallback when no laser-off frame exists:
+  - synthetic background suppression using `R - max(G, B)` before segmentation.
+- Enforced strict straight-line consistency:
+  - robust line fit after refinement
+  - hard rejection of points farther than `line_distance_threshold_px` from the line.
+- Updated calibration manager (`app/full_calibration.py`) to use the Horus-reference extractor in laser calibration/recompute flow.
+- Added `horus` section to `Spectrum_dial` for fast tuning without code edits (channel, threshold, blur, window, refinement, line-distance gate).
+- Validation on `Calibration_Dataset/CAL_2` recompute:
+  - valid frames: camera=25, laser=20, axis=14
+  - laser plane residual RMS: ~0.263
+  - debug artifacts generated under `output/Laser_calibration_output_Images/` (stripe-only, removed-stripe, mask, overlay).
+
+[34] Hybrid square-aware Horus extraction + progress-signal hardening
+- Extended calibration laser extraction with square-aware hybrid refinement in `app/laser_segmentation.py`:
+  - fit a straight line from Horus seed centerline and enforce hard distance-to-line gates
+  - build a narrow line-band ROI for second-pass recovery
+  - apply explicit black-square / white-square color-band logic inside checkerboard geometry masks
+  - recover saturated white-square laser core using white-core + pale-red border support while keeping line-consistency filtering.
+- Added `hybrid_color` defaults to `Spectrum_dial` and extractor fallback config so calibration tuning remains file-driven.
+- Hardened `TaskManager` progress callback injection (`app/tasks.py`) to accept both one-payload and multi-argument progress calls by normalizing multi-arg progress into tuples; this prevents `progress(PyObject) ... arguments given` runtime failures.
+- Revalidated on `Calibration_Dataset/CAL_2/raw_images/laser`:
+  - checkerboard valid: 20/21 (only `laser_0005` failed checkerboard detection)
+  - stripe extraction valid: 20/21
+  - full recompute succeeded and rewrote calibration outputs atomically.
+
+[35] Scan-session object isolation hardening (radius clamp + stripe-component cleanup + turntable rejection)
+- Added strict axis-radius clipping in point-cloud generation: points farther than 75 mm from the calibrated turntable axis are discarded (`15 cm` diameter guardrail).
+- Added per-frame curvilinear component filtering after stripe extraction to keep only line-like connected segments and reject random blobs/noise fragments.
+- Added automatic turntable-level rejection in axis coordinates:
+  - estimate dominant turntable level from point-density histogram along axis,
+  - keep object-side points only (above/below selection with spread/support checks),
+  - discard turntable-projected stripe points before global outlier filtering.
+- Integrated these filters in `app/point_cloud.py` scan pipeline only (no calibration extraction changes).
+- Validation on `Scan_Sessions/scan_coco_oil_1`:
+  - all frames processed (`128/128`),
+  - turntable filter active and removing non-object side points,
+  - final cloud respects axis radius bound (<75 mm max radial distance).
+
+[36] 3D Scan setup UX update + higher image-per-rev control + log auto-scroll lock
+- Renamed Scan Setup motor fields to be more intuitive (driver microstep, full steps/rev, pulse width, settle delay, etc.).
+- Added scan setup helper diagnostics:
+  - live geometry summary (microsteps/image, deg/image, effective images/rev),
+  - driver-theoretical image/rev limit at current microstep,
+  - quick presets for 400 and 800 images/rev,
+  - "Test 1 Frame Step" action to run one motor increment using scan settings.
+- Added dynamic frame-limit enforcement using current motor steps and microstep (max images/rev = steps_per_rev * microstep).
+- Reduced oversized scan workflow buttons to compact uniform widths for cleaner layout.
+- Enabled auto-scroll lock for logs (scan/ESP/calculation logs always jump to latest line on append).
+
+[37] Calibration laser extractor hardened (strict seed -> temp line -> +-4 px red-dominant expansion -> final narrow line)
+- Reworked `extract_horus_calibration_centerline` in `app/laser_segmentation.py` to enforce the calibration-only straight-line workflow:
+  - strict red seed extraction first (dual-red hue + red-dominance + red-ratio + ROI),
+  - robust temporary line fit from seed pixels,
+  - near-line pixel recovery constrained to `temp_line_band_px` (default 4 px) with red-dominance checks,
+  - final narrow-line fit and mask with row-run continuity filtering.
+- Added a final calibration-only enrichment pass around the fitted center line (`final_red_expand_band_px`, default 4 px) to include nearby red-dominant pixels (`R > G`, `R > B` with configurable margin), then re-thinned to final line width.
+- Tightened rejection of checkerboard noise via:
+  - hue gating in near-line expansion,
+  - line-band keep filter,
+  - connected-component size gates,
+  - per-row run selection near the fitted line,
+  - final point-to-line distance clipping.
+- Added new `calibration_line_refine` knobs in `Spectrum_dial` defaults for seed/near-line/final stages (`*_hue_*`, `*_rratio_*`, `final_red_*`, `final_point_line_dist_px`).
+- Validation on `LaserScannerDatasets/Calibration_Dataset/cal_1/raw_images/laser`: 10/10 laser frames extracted successfully, with 114-291 centerline points/frame and p90 line residuals ~0.13-0.53 px.
+
+[38] Calibration stripe center-offset reduction (black/white square aware evidence model)
+- Refined calibration-only final stripe candidate stage in `app/laser_segmentation.py` to explicitly separate:
+  - black-square laser pixels: strong red dominance (`R >> G,B`) with darker-value preference,
+  - white-square center laser pixels: bright whitish core with slight but positive red dominance (`R > G,B` by a small margin).
+- Added centerline extraction by row-wise evidence peak near the fitted line (`_centerline_from_line_evidence`) instead of broad centroid on thick masks, to reduce lateral offset from the true laser center.
+- Added new `calibration_line_refine` tuning knobs for this behavior:
+  - `black_red_dom_margin`, `black_redness_min`, `black_val_max`
+  - `white_core_val_min`, `white_core_sat_max`, `white_core_red_dom_min`, `white_core_rratio_min`
+  - `center_white_boost`, `center_black_boost`, `center_subpixel_half_window`
+- Validation on `Calibration_Dataset/cal_1/raw_images/laser`: 10/10 frames still extracted successfully after the offset-focused update.
+
+[39] Calibration bright-core prioritization for centerline placement
+- Adjusted calibration-only stripe extraction to prioritize the **middle bright core** of the laser line (instead of reddish side lobes), while preserving black-square red-dominant behavior.
+- Added dynamic white-core detection in the near-line band with configurable percentile/floor/cap (`white_core_v_percentile`, `white_core_v_floor`, `white_core_v_cap`) and tolerant red checks for whitish cores.
+- Re-centered line fitting with white-core weighted evidence so final narrow-band centerline follows the bright stripe center more closely.
+- Added per-frame white-core diagnostics in metrics (`white_core_pixels`, `white_core_v_threshold`) for tuning visibility.
+
+[40] White-core centerline guarded by red-boundary context
+- Added calibration-only white-core validation rule in `app/laser_segmentation.py`: a bright center candidate is accepted as stripe center only if it is bracketed by red-dominant boundary evidence on both sides along the line normal.
+- Implemented `_white_core_bracket_strength(...)` and new `Spectrum_dial` controls:
+  - `white_bracket_search_px`
+  - `white_bracket_min_hits_per_side`
+  - `white_bracket_min_strength`
+  - `white_core_min_strict_pixels`
+- Final centerline weighting now prioritizes `white_core_strict` (bracket-validated center core) to avoid selecting lateral white pixels as the main center line on white checkerboard squares.
+- Validation on `Calibration_Dataset/cal_1/raw_images/laser`: 10/10 frames extracted; strict white-core pixels are reported via `white_core_strict_pixels` for per-frame tuning/debug.
+
+[41] 3D calculation speed + curvilinear stripe extraction robustness (scan pipeline)
+- Added frame-level parallel processing in `app/point_cloud.py` using `ThreadPoolExecutor`:
+  - each frame now runs load -> stripe extraction -> triangulation -> axis transform in worker threads,
+  - progress reporting remains active while futures complete,
+  - output safety is preserved (`output_Point_cloud__tmp` swap remains unchanged).
+- Added `PointCloudOptions.max_workers` (default `0` = auto CPU-based worker count).
+- Refactored per-frame computation into `_process_scan_frame(...)` to keep main pipeline clean and parallel-safe.
+- Strengthened scan stripe extraction with additional unbiased curvilinear methods:
+  - existing Hessian/Frangi-style multiscale ridge + Steger subpixel detector,
+  - added distance-transform ridge-center maxima (`_distance_ridge_points`) as a second centerline cue,
+  - merged multi-method points (`_merge_points_uv`) before component filtering.
+- Added center-profile validation to reduce “pixel hunting” noise:
+  - `_filter_points_by_center_profile` keeps candidates with bright/valid center evidence and red-shoulder support on both sides (direction-agnostic sampling over multiple orientations),
+  - fallback keeps original set when profile filter is too aggressive, avoiding line collapse.
+- Tightened component selection in `_filter_curvilinear_components` (continuity-aware scoring and stricter keep floor), reducing random fragments/background noise.
+- Validation:
+  - full run on `Scan_Sessions/scan_coco` succeeded (`frames_ok=193/200`, `points_total=129007` after filtering),
+  - quick threaded debug run on first 5 frames with stage-image writes also succeeded.
+
+[42] Explicit turntable recognition context + 150 mm diameter background filtering context
+- Extended 3D calculation filtering report in `app/point_cloud.py` with explicit stage context:
+  - `axis_radius_clip` now reports diameter/radius and removed-count (`150 mm` diameter via `75 mm` radius default),
+  - `turntable_plane_filter` now reports ring-based recognition details (`ring_threshold_mm`, `ring_points`, recognized axis level, kept side, removed points),
+  - `background_density_filter` now reports voxel-density cleanup stats.
+- Improved turntable-level recognition to prefer a ring sample near turntable radius when estimating the dominant turntable axis level, reducing object bias in level detection.
+- Added background density filter stage (`_background_density_filter`) using voxel occupancy + neighbor support to suppress isolated floating spatial noise.
+- Wired these contexts into 3D Calculation UI logs (`app/ui.py`) after successful compute:
+  - axis cylinder filter summary,
+  - turntable recognition summary,
+  - background density filter summary.
+- Validation on `Scan_Sessions/scan_coco`:
+  - point cloud generation succeeded,
+  - report includes explicit `axis_radius_clip`, `turntable_plane_filter`, and `background_density_filter` sections.
+
+[43] Scan stripe extraction reworked to red-first multi-detector curvilinear pipeline (no straight-line locus)
+- Reworked scan extraction (`app/point_cloud.py::extract_stripe_points`) to prioritize red pixels first, then combine multiple unbiased curvilinear detectors:
+  - strict red candidate mask (dual-red hue + red dominance / red delta),
+  - bright-core inclusion only when near red-supported regions (for white-square stripe core),
+  - multiscale ridge response,
+  - Steger subpixel ridge detector,
+  - distance-transform ridge-center maxima detector,
+  - dynamic-programming curvilinear trace (`_trace_curvilinear_path`) with smoothness/gap penalties (shape-agnostic, no straight-line fit assumption).
+- Added center-profile validation and post-merge consolidation so random pixel noise is reduced while preserving bends/edges of projected stripe.
+- Added new extraction config knobs in `StripeExtractionConfig` for the curvilinear trace:
+  - `dp_top_k_per_bin`, `dp_max_step_px`, `dp_gap_penalty`, `dp_smooth_penalty`, `dp_min_points`.
+- Added extraction diagnostics in metrics:
+  - `dp_trace_points`, `dp_axis`, `dp_bins_used`, `centerline_used`, `centerline_points`.
+- Validation:
+  - first 16 frames of `Scan_Sessions/scan_coco` processed with `16/16` extraction success,
+  - end-to-end 20-frame point-cloud run succeeded with explicit turntable/background filtering context preserved.
+
+[44] Calibration laser line detection switched to reference `line_detection/main.py` pipeline
+- Calibration extractor now uses the same two-stage reference method from `line_detection/main.py` in `app/laser_segmentation.py::extract_horus_calibration_centerline`:
+  - laser likelihood map,
+  - multi-scale Hessian ridge + best-component wide ROI,
+  - rotated row-wise robust center fitting,
+  - reconnect/smooth centerline,
+  - narrow-band mask generation.
+- `FullCalibrationManager` now relies on this reference extractor for calibration laser frames (`app/full_calibration.py::_extract_laser_stripe_points_robust`) with no fallback to the previous locus-guided calibration method.
+- Updated laser algorithm metadata tag to `v8_reference_line_detection_main_py`.
+- Validation on `Calibration_Dataset/cal_1/raw_images/laser`: checkerboard found and stripe extraction succeeded on sampled frames using detector tag `reference_line_detection_main_py`.
+
+[45] Calibration line extraction replaced with updated `line_detection` centerline module
+- Added reusable module `app/centerline_from_wide_roi.py`, ported from `line_detection/centerline_from_wide_roi.py`:
+  - Steger-normal profiling on wide ROI,
+  - robust IGGM-style gray-gravity center with baseline subtraction + winsorized saturation handling + Huber weighting,
+  - per-row tracking, max-jump rejection, small-gap interpolation, and smoothing.
+- Rewired `app/laser_segmentation.py::extract_horus_calibration_centerline` to use this module entirely for centerline extraction (calibration path), while keeping the existing wide-ROI detector stage intact.
+- Added tunable config section `centerline_from_wide_roi` in `Spectrum_dial` for no-code parameter adjustment.
+- Calibration validation on `Calibration_Dataset/cal_1/raw_images/laser`: 10/10 images extracted successfully with detector tag `reference_line_detection_main_py_centerline_from_wide_roi`.
+
+[46] Calibration laser output folder split + biased 3 px locus finalization
+- Calibration laser debug output now writes into dedicated subfolders under `output/Laser_calibration_output_Images/`:
+  - `Line_Stripped_images` (original image with final laser strip removed),
+  - `Line_Only_images` (only extracted final line pixels),
+  - `Line_Masks` (final binary masks),
+  - `Line_Overlay_images` (annotated overlays).
+- Added calibration-only biased locus post-step in `app/full_calibration.py::_extract_laser_stripe_points_robust`:
+  - take extracted thin points,
+  - fit a line locus,
+  - build a ~3 px wide band (`calibration_locus_width_px`, default 3.0) constrained inside checkerboard ROI,
+  - use this biased band as the final calibration stripe mask and point set.
+- Added `reference_line.calibration_locus_width_px` to `Spectrum_dial` so you can tune line width without editing code.
+
+[47] Threaded laser extraction in calibration recompute
+- Accelerated calibration recompute laser phase in `app/full_calibration.py::recompute_from_raw_images` using `ThreadPoolExecutor`.
+- Laser frame processing (load -> checkerboard detect -> stripe extraction) now runs in parallel workers; results are merged safely on the main recompute loop.
+- Added tuning key `reference_line.laser_recompute_workers` in `Spectrum_dial` for worker-count control.
+- Progress callback remains active and now tracks completed futures; cancel token handling is preserved.
+
+[48] Recompute threading limited to prevent PC overload
+- Reworked laser recompute threading policy in `app/full_calibration.py` to use conservative bounded concurrency.
+- Added hard default/cap in `Spectrum_dial` + defaults:
+  - `reference_line.laser_recompute_workers: 2`
+  - `reference_line.laser_recompute_workers_cap: 2`
+- Recompute now keeps only a small bounded in-flight future set (not all images queued at once), reducing CPU spikes and memory pressure.

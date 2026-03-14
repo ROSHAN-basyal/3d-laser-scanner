@@ -1,0 +1,4110 @@
+import json
+import hashlib
+import math
+import shutil
+import sys
+import threading
+import time
+from datetime import datetime
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Callable, Optional
+
+import cv2
+import numpy as np
+from PySide6.QtCore import QSettings, Qt, QTimer
+from PySide6.QtGui import QCloseEvent, QKeySequence, QPixmap, QShortcut, QTextCursor
+from PySide6.QtWidgets import (
+    QCheckBox,
+    QComboBox,
+    QDoubleSpinBox,
+    QFileDialog,
+    QFormLayout,
+    QGroupBox,
+    QHBoxLayout,
+    QInputDialog,
+    QLabel,
+    QLineEdit,
+    QMainWindow,
+    QMessageBox,
+    QPlainTextEdit,
+    QPushButton,
+    QScrollArea,
+    QSplitter,
+    QSlider,
+    QSpinBox,
+    QStatusBar,
+    QTabWidget,
+    QVBoxLayout,
+    QWidget,
+)
+
+from .full_calibration import CalibrationState, CaptureResult, FullCalibrationManager
+from .camera_lock import CameraLockManager, CameraLockOutcome
+from .camera import CameraManager
+from .esp import EspResult
+from .esp_thread import EspThreadClient
+from .point_cloud import (
+    PointCloudOptions,
+    StripeExtractionConfig,
+    discover_scan_json,
+    extract_stripe_points,
+    generate_point_cloud,
+    load_scan_data,
+    resolve_frame_paths,
+)
+from .tasks import TaskManager
+from .utils import frame_resolution, frame_to_qimage, resolution_text
+from .paths import (
+    calibration_root,
+    datasets_root,
+    ensure_base_structure,
+    scans_root,
+    validate_new_folder_name,
+)
+
+
+@dataclass
+class ScanConfig:
+    microstep: int
+    motor_steps_per_rev: int
+    pulse_us: int
+    settle_ms: int
+    step_per_capture: int
+    total_rotation_deg: float
+    direction: int
+    use_laser1: bool
+    use_laser2: bool
+    capture_laser_off_reference: bool
+
+    @property
+    def full_rev_steps(self) -> int:
+        return max(1, self.motor_steps_per_rev * self.microstep)
+
+    @property
+    def deg_per_step(self) -> float:
+        return 360.0 / float(self.full_rev_steps)
+
+    @property
+    def deg_per_frame(self) -> float:
+        return float(self.step_per_capture) * self.deg_per_step
+
+    @property
+    def total_positions(self) -> int:
+        total_steps = max(1, int(round((self.total_rotation_deg / 360.0) * self.full_rev_steps)))
+        return max(1, int(math.ceil(total_steps / max(1, self.step_per_capture))))
+
+    @property
+    def laser_mask(self) -> int:
+        return (1 if self.use_laser1 else 0) | (2 if self.use_laser2 else 0)
+
+
+class CameraPreviewWindow(QMainWindow):
+    def __init__(self, owner: "LaserScannerWindow") -> None:
+        super().__init__(owner)
+        self.owner = owner
+        self.setWindowTitle("Camera Preview")
+        self.resize(980, 700)
+
+        self._suppress_updates = False
+
+        central = QWidget(self)
+        layout = QVBoxLayout(central)
+        layout.setContentsMargins(10, 10, 10, 10)
+        layout.setSpacing(8)
+
+        self.preview_label = QLabel("Preview inactive")
+        self.preview_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.preview_label.setMinimumHeight(420)
+        self.preview_label.setStyleSheet("background:#11131a;color:#d7dae3;border:1px solid #2a2f3c;")
+        layout.addWidget(self.preview_label, 1)
+
+        controls = QGroupBox("Controls")
+        cf = QFormLayout(controls)
+        self.af_once_button = QPushButton("AF Once")
+        self.focus_lock_toggle = QCheckBox("Lock Focus")
+        self.wb_lock_toggle = QCheckBox("Lock White Balance")
+        self.exposure_lock_toggle = QCheckBox("Lock Exposure")
+        self.zoom_slider = QSlider(Qt.Orientation.Horizontal)
+        self.zoom_slider.setRange(60, 200)
+        self.zoom_slider.setValue(100)
+        self.zoom_value_label = QLabel("1.00x")
+        zoom_row = QWidget()
+        zr = QHBoxLayout(zoom_row)
+        zr.setContentsMargins(0, 0, 0, 0)
+        zr.addWidget(self.zoom_slider, 1)
+        zr.addWidget(self.zoom_value_label)
+        self.refresh_status_button = QPushButton("Refresh Status")
+        self.focus_test_button = QPushButton("Focus Stability Test")
+        cf.addRow(self.af_once_button)
+        cf.addRow(self.focus_lock_toggle)
+        cf.addRow(self.wb_lock_toggle)
+        cf.addRow(self.exposure_lock_toggle)
+        cf.addRow("Zoom", zoom_row)
+        cf.addRow(self.refresh_status_button)
+        cf.addRow(self.focus_test_button)
+        layout.addWidget(controls)
+
+        status = QGroupBox("Status")
+        sf = QFormLayout(status)
+        self.focus_status_label = QLabel("-")
+        self.focus_distance_label = QLabel("-")
+        self.wb_status_label = QLabel("-")
+        self.exposure_status_label = QLabel("-")
+        self.zoom_status_label = QLabel("-")
+        self.status_timestamp_label = QLabel("-")
+        self.focus_test_result_label = QLabel("-")
+        sf.addRow("Focus", self.focus_status_label)
+        sf.addRow("Focus distance", self.focus_distance_label)
+        sf.addRow("WB", self.wb_status_label)
+        sf.addRow("Exposure", self.exposure_status_label)
+        sf.addRow("Zoom", self.zoom_status_label)
+        sf.addRow("Last status", self.status_timestamp_label)
+        sf.addRow("Stability test", self.focus_test_result_label)
+        layout.addWidget(status)
+
+        self.setCentralWidget(central)
+
+        self.af_once_button.clicked.connect(lambda: self.owner._remote_cmd(self.owner.camera.remote_focus_af_once))
+        self.focus_lock_toggle.toggled.connect(self._on_focus_toggle)
+        self.wb_lock_toggle.toggled.connect(self._on_wb_toggle)
+        self.exposure_lock_toggle.toggled.connect(self._on_exposure_toggle)
+        self.zoom_slider.valueChanged.connect(self._on_zoom_changed)
+        self.refresh_status_button.clicked.connect(self.owner._refresh_remote_status)
+        self.focus_test_button.clicked.connect(self._run_focus_test)
+
+    def _on_focus_toggle(self, value: bool) -> None:
+        if self._suppress_updates:
+            return
+        self.owner._remote_cmd(lambda: self.owner.camera.remote_set_focus_lock(value))
+
+    def _on_wb_toggle(self, value: bool) -> None:
+        if self._suppress_updates:
+            return
+        self.owner._remote_cmd(lambda: self.owner.camera.remote_set_white_balance_lock(value))
+
+    def _on_exposure_toggle(self, value: bool) -> None:
+        if self._suppress_updates:
+            return
+        self.owner._remote_cmd(lambda: self.owner.camera.remote_set_exposure_lock(value))
+
+    def _on_zoom_changed(self, value: int) -> None:
+        if self._suppress_updates:
+            return
+        zoom = max(0.1, value / 100.0)
+        self.zoom_value_label.setText(f"{zoom:.2f}x")
+        self.owner._remote_cmd(lambda: self.owner.camera.remote_set_zoom(zoom))
+
+    def _run_focus_test(self) -> None:
+        self.focus_test_result_label.setText("Running...")
+        self.owner._run_focus_stability_test(self._on_focus_test_done)
+
+    def _on_focus_test_done(self, result: dict[str, Any]) -> None:
+        if not result:
+            self.focus_test_result_label.setText("Failed")
+            return
+        status = "PASS" if result.get("passed") else "FAIL"
+        detail = result.get("detail", "")
+        self.focus_test_result_label.setText(f"{status} {detail}".strip())
+
+    def set_preview(self, pixmap: Optional[QPixmap]) -> None:
+        if pixmap is None:
+            self.preview_label.setText("Preview inactive")
+            self.preview_label.setPixmap(QPixmap())
+            return
+        target = self.preview_label.contentsRect().size()
+        if target.width() <= 1 or target.height() <= 1:
+            return
+        self.preview_label.setPixmap(
+            pixmap.scaled(target, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation)
+        )
+
+    def update_status(self, status: dict[str, Any]) -> None:
+        focus = status.get("focus") or {}
+        exposure = status.get("exposure") or {}
+        wb = status.get("whiteBalance") or {}
+        zoom = status.get("zoom") or {}
+        focus_state = focus.get("state") or focus.get("mode") or "-"
+        focus_locked = bool(focus.get("locked"))
+        focus_distance = focus.get("focusDistance") or focus.get("lensPosition")
+        if focus_distance is None:
+            focus_distance_text = "-"
+        else:
+            focus_distance_text = f"{float(focus_distance):.4f}"
+
+        self._suppress_updates = True
+        self.focus_lock_toggle.setChecked(focus_locked)
+        self.wb_lock_toggle.setChecked(bool(wb.get("locked")))
+        self.exposure_lock_toggle.setChecked(bool(exposure.get("locked")))
+        zoom_value = float(zoom.get("current", 1.0) or 1.0)
+        self.zoom_slider.setValue(int(round(zoom_value * 100.0)))
+        self.zoom_value_label.setText(f"{zoom_value:.2f}x")
+        self._suppress_updates = False
+
+        self.focus_status_label.setText(f"{focus_state} | {'LOCKED' if focus_locked else 'AUTO'}")
+        self.focus_distance_label.setText(focus_distance_text)
+        self.wb_status_label.setText("LOCKED" if wb.get("locked") else "AUTO")
+        self.exposure_status_label.setText("LOCKED" if exposure.get("locked") else "AUTO")
+        self.zoom_status_label.setText(f"{zoom_value:.2f}x")
+        self.status_timestamp_label.setText(time.strftime("%H:%M:%S"))
+
+    def closeEvent(self, event: QCloseEvent) -> None:  # noqa: N802
+        try:
+            self.owner._on_preview_window_closed()
+        finally:
+            super().closeEvent(event)
+
+
+class LaserScannerWindow(QMainWindow):
+    def __init__(self) -> None:
+        super().__init__()
+        self.setWindowTitle("LaserScannerControl")
+        self.resize(1460, 900)
+
+        ensure_base_structure()
+
+        self.camera = CameraManager()
+        self.calibration = FullCalibrationManager()
+        self.camera_lock_manager = CameraLockManager(self.camera)
+        self.esp = EspThreadClient()
+        self.task_manager = TaskManager(self)
+        self.settings = QSettings("LaserScannerControl", "LaserScannerControl")
+        self.camera_access_lock = threading.RLock()
+
+        self.last_frame = None
+        self.remote_status: dict[str, Any] = {}
+        self.preview_window: Optional["CameraPreviewWindow"] = None
+        self.loaded_full_bundle: Optional[dict[str, Any]] = None
+        self.loaded_full_bundle_path: Optional[Path] = None
+        self.loaded_full_bundle_dir: Optional[Path] = None
+        self.loaded_full_bundle_valid = False
+        self.loaded_full_bundle_block_reason = ""
+        self.loaded_full_bundle_warnings: list[str] = []
+        self.pending_scan_camera_preset: Optional[dict[str, Any]] = None
+        self.calibration_lock_state: Optional[dict[str, Any]] = None
+        self.scan_lock_state: Optional[dict[str, Any]] = None
+        self._calibration_locking = False
+        self._scan_locking = False
+        self._calibration_lock_ready = False
+        self._scan_lock_ready = False
+        self.current_camera_part: Optional[dict[str, Any]] = None
+        self.current_laser_part: Optional[dict[str, Any]] = None
+        self.laser_calib_active_mask = 0
+        self._suppress_remote = False
+
+        self._last_fps_time: Optional[float] = None
+        self._smoothed_fps = 0.0
+
+        self.frame_timer = QTimer(self)
+        self.frame_timer.setInterval(45)
+        self.frame_timer.timeout.connect(self._update_preview)
+
+        self.auto_capture_timer = QTimer(self)
+        self.auto_capture_timer.timeout.connect(self._auto_capture_tick)
+        self._auto_capture_remaining = 0
+
+        self._esp_queue: list[tuple[str, Callable[[], EspResult], Optional[Callable[[EspResult], None]]]] = []
+        self._esp_running = False
+        self.esp_log_lines: list[str] = []
+        self._suppress_esp_toggle_events = False
+
+        self.scan_mode = "idle"
+        self.scan_abort_event = threading.Event()
+        self.scan_cfg: Optional[ScanConfig] = None
+        self.scan_log_lines: list[str] = []
+        self.scan_manifest: dict[str, Any] = {}
+        self.scan_manifest_path: Optional[Path] = None
+        self.scan_session_dir: Optional[Path] = None
+        self.scan_session_name: str = ""
+        self._scan_start_pending = False
+        self.manual_capture_count = 0
+        self.calibration_session_dir: Optional[Path] = None
+        self.calibration_raw_session_dir: Optional[Path] = None
+        self.calc_scan_json_path: Optional[Path] = None
+        self.calc_scan_data: Optional[dict[str, Any]] = None
+        self.calc_calibration_path: Optional[Path] = None
+        self.calc_calibration_payload: Optional[dict[str, Any]] = None
+        self.calc_log_lines: list[str] = []
+        self._ui_heartbeat_last = time.monotonic()
+        self._ui_heartbeat_timer = QTimer(self)
+        self._ui_heartbeat_timer.setInterval(500)
+        self._ui_heartbeat_timer.timeout.connect(self._ui_heartbeat_tick)
+        self._ui_heartbeat_timer.start()
+        self.esp_ports_timer = QTimer(self)
+        self.esp_ports_timer.setInterval(1500)
+        self.esp_ports_timer.timeout.connect(self._refresh_esp_ports)
+
+        self._build_ui()
+        self._bind_events()
+        self._load_prefs()
+        self._reload_spectrum_dial(silent=True)
+        self._refresh_esp_ports()
+        self._refresh_controls()
+
+    def _build_ui(self) -> None:
+        central = QWidget(self)
+        page = QVBoxLayout(central)
+        page.setContentsMargins(10, 10, 10, 10)
+        page.setSpacing(10)
+
+        header = QHBoxLayout()
+        self.connection_badge = QLabel("Disconnected")
+        self.mode_badge = QLabel("Mode: -")
+        self.ready_badge = QLabel("READY: NO")
+        header.addWidget(QLabel("Laser Scanner Control"), 1)
+        header.addWidget(self.connection_badge)
+        header.addWidget(self.mode_badge)
+        header.addWidget(self.ready_badge)
+        page.addLayout(header)
+
+        preview_panel = QGroupBox("Live Preview")
+        preview_layout = QVBoxLayout(preview_panel)
+        self.main_preview_label = QLabel("Preview inactive")
+        self.main_preview_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.main_preview_label.setMinimumHeight(420)
+        self.main_preview_label.setStyleSheet("background:#11131a;color:#d7dae3;border:1px solid #2a2f3c;")
+        preview_layout.addWidget(self.main_preview_label, 1)
+
+        self.tabs = QTabWidget()
+        self.tabs.addTab(self._as_scroll_tab(self._build_camera_tab()), "Camera")
+        self.tabs.addTab(self._as_scroll_tab(self._build_calibration_tab()), "Calibration")
+        self.tabs.addTab(self._as_scroll_tab(self._build_esp_tab()), "ESP settings")
+        self.tabs.addTab(self._as_scroll_tab(self._build_scan_tab()), "3D Scan")
+        self.tabs.addTab(self._as_scroll_tab(self._build_calculation_tab()), "3D Calculation")
+
+        splitter = QSplitter(Qt.Orientation.Horizontal)
+        splitter.addWidget(preview_panel)
+        splitter.addWidget(self.tabs)
+        splitter.setStretchFactor(0, 1)
+        splitter.setStretchFactor(1, 2)
+        page.addWidget(splitter, 1)
+        self.setCentralWidget(central)
+        self.setStatusBar(QStatusBar(self))
+        self.capture_shortcut = QShortcut(QKeySequence("Space"), self)
+
+    @staticmethod
+    def _as_scroll_tab(content: QWidget) -> QScrollArea:
+        area = QScrollArea()
+        area.setWidgetResizable(True)
+        area.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        area.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        area.setWidget(content)
+        return area
+
+    def _build_camera_tab(self) -> QWidget:
+        tab = QWidget()
+        layout = QVBoxLayout(tab)
+
+        src = QGroupBox("Camera Source")
+        sf = QFormLayout(src)
+        self.source_combo = QComboBox()
+        self.source_combo.addItems(["Local Webcam", "IP Camera URL"])
+        self.ip_url_input = QLineEdit("http://192.168.1.64:8088")
+        self.connect_button = QPushButton("Connect")
+        self.disconnect_button = QPushButton("Disconnect")
+        row = QWidget()
+        rl = QHBoxLayout(row)
+        rl.setContentsMargins(0, 0, 0, 0)
+        rl.addWidget(self.connect_button)
+        rl.addWidget(self.disconnect_button)
+        sf.addRow("Source", self.source_combo)
+        sf.addRow("URL / Stream", self.ip_url_input)
+        sf.addRow(row)
+
+        cap = QGroupBox("Capture")
+        cf = QFormLayout(cap)
+        self.image_format_combo = QComboBox()
+        self.image_format_combo.addItems(["png", "jpg"])
+        self.auto_increment_checkbox = QCheckBox("Auto-increment filename")
+        self.auto_increment_checkbox.setChecked(True)
+        self.rotate_capture_checkbox = QCheckBox("Rotate 90deg CCW")
+        self.rotate_capture_checkbox.setChecked(True)
+        self.capture_button = QPushButton("Capture Frame")
+        self.captured_count_label = QLabel("Captured: 0")
+        cf.addRow("Image Format", self.image_format_combo)
+        cf.addRow(self.auto_increment_checkbox)
+        cf.addRow(self.rotate_capture_checkbox)
+        cf.addRow(self.capture_button)
+        cf.addRow(self.captured_count_label)
+        cf.addRow(QLabel("Shortcut: Space"))
+
+        stats = QGroupBox("Stats")
+        st = QFormLayout(stats)
+        self.remote_refresh_button = QPushButton("Refresh Remote Status")
+        self.server_status_label = QLabel("-")
+        self.fps_label = QLabel("0.0")
+        self.resolution_label = QLabel("-")
+        st.addRow(self.remote_refresh_button)
+        st.addRow("Server", self.server_status_label)
+        st.addRow("FPS", self.fps_label)
+        st.addRow("Resolution", self.resolution_label)
+
+        preview = QGroupBox("Live Preview")
+        pf = QFormLayout(preview)
+        self.open_preview_button = QPushButton("Open Live Preview")
+        self.preview_status_label = QLabel("Closed")
+        pf.addRow(self.open_preview_button)
+        pf.addRow("Status", self.preview_status_label)
+
+        remote = QGroupBox("Remote Controls (HTTP camera)")
+        rf = QFormLayout(remote)
+        self.remote_zoom_slider = QSpinBox()
+        self.remote_zoom_slider.setRange(60, 200)
+        self.remote_zoom_slider.setValue(100)
+        self.remote_zoom_apply = QPushButton("Apply Zoom")
+        self.remote_zoom_06_button = QPushButton("0.6x")
+        self.remote_zoom_10_button = QPushButton("1.0x")
+        self.remote_zoom_20_button = QPushButton("2.0x")
+        zoom_btn = QWidget()
+        zbl = QHBoxLayout(zoom_btn)
+        zbl.setContentsMargins(0, 0, 0, 0)
+        zbl.addWidget(self.remote_zoom_06_button)
+        zbl.addWidget(self.remote_zoom_10_button)
+        zbl.addWidget(self.remote_zoom_20_button)
+        self.remote_af_once_button = QPushButton("AF Once")
+        self.focus_lock_checkbox = QCheckBox("Lock Focus")
+        self.remote_exposure_lock_checkbox = QCheckBox("Lock Exposure")
+        self.remote_exposure_offset_spin = QDoubleSpinBox()
+        self.remote_exposure_offset_spin.setRange(-5.0, 5.0)
+        self.remote_exposure_offset_spin.setSingleStep(0.1)
+        self.remote_exposure_apply = QPushButton("Apply Exposure Offset")
+        self.remote_wb_lock_checkbox = QCheckBox("Lock White Balance")
+        self.remote_capture_quality_spin = QSpinBox()
+        self.remote_capture_quality_spin.setRange(50, 100)
+        self.remote_capture_quality_spin.setValue(95)
+        self.remote_capture_quality_apply = QPushButton("Apply Capture Quality")
+        self.remote_apply_preset_button = QPushButton("Apply Laser Scan Preset")
+        rf.addRow("Zoom x100", self.remote_zoom_slider)
+        rf.addRow(self.remote_zoom_apply)
+        rf.addRow(zoom_btn)
+        rf.addRow(self.remote_af_once_button)
+        rf.addRow(self.focus_lock_checkbox)
+        rf.addRow(self.remote_exposure_lock_checkbox)
+        rf.addRow("Exposure Offset", self.remote_exposure_offset_spin)
+        rf.addRow(self.remote_exposure_apply)
+        rf.addRow(self.remote_wb_lock_checkbox)
+        rf.addRow("Capture Quality (JPEG)", self.remote_capture_quality_spin)
+        rf.addRow(self.remote_capture_quality_apply)
+        rf.addRow(self.remote_apply_preset_button)
+
+        layout.addWidget(src)
+        layout.addWidget(cap)
+        layout.addWidget(stats)
+        layout.addWidget(preview)
+        layout.addWidget(remote)
+        layout.addStretch(1)
+        return tab
+
+    def _build_calibration_tab(self) -> QWidget:
+        tab = QWidget()
+        layout = QVBoxLayout(tab)
+
+        board = QGroupBox("Board Settings")
+        bf = QFormLayout(board)
+        self.calibration_inner_cols_spin = QSpinBox()
+        self.calibration_inner_cols_spin.setRange(3, 20)
+        self.calibration_inner_cols_spin.setValue(7)
+        self.calibration_inner_rows_spin = QSpinBox()
+        self.calibration_inner_rows_spin.setRange(3, 20)
+        self.calibration_inner_rows_spin.setValue(5)
+        self.calibration_square_mm_spin = QDoubleSpinBox()
+        self.calibration_square_mm_spin.setRange(1.0, 200.0)
+        self.calibration_square_mm_spin.setValue(28.0)
+        self.calibration_square_mm_spin.setSuffix(" mm")
+        self.calibration_settle_delay_spin = QSpinBox()
+        self.calibration_settle_delay_spin.setRange(0, 5000)
+        self.calibration_settle_delay_spin.setValue(200)
+        self.calibration_output_name_input = QLineEdit("my_full_calibration")
+        self.calibration_delete_images_checkbox = QCheckBox("Delete calibration images after save")
+        self.calibration_delete_images_checkbox.setChecked(False)
+        self.calibration_delete_images_checkbox.setVisible(False)
+        bf.addRow("Inner corners (cols)", self.calibration_inner_cols_spin)
+        bf.addRow("Inner corners (rows)", self.calibration_inner_rows_spin)
+        bf.addRow("Square size", self.calibration_square_mm_spin)
+        bf.addRow("Settle delay", self.calibration_settle_delay_spin)
+        bf.addRow("Final Calibration Name", self.calibration_output_name_input)
+        # Images are always preserved; do not show delete option.
+        bf.addRow(QLabel("8x6 squares => 7x5 inner corners. Clipped boards are invalid."))
+
+        workflow = QGroupBox("Unified Calibration Workflow (Single Flow)")
+        cf = QFormLayout(workflow)
+        self.calibration_start_session_button = QPushButton("Start Calibration")
+        self.calibration_abort_button = QPushButton("Abort Current Phase")
+        self.calibration_lock_button = QPushButton("Lock Camera Now")
+        self.calibration_lock_status_label = QLabel("Camera lock: -")
+        self.calibration_capture_button = QPushButton("Capture Camera Frame")
+        self.calibration_required_samples_spin = QSpinBox()
+        self.calibration_required_samples_spin.setRange(5, 200)
+        self.calibration_required_samples_spin.setValue(25)
+        self.calibration_run_camera_button = QPushButton("Run Camera Calibration")
+
+        self.laser_calib_capture_button = QPushButton("Capture Laser Frame")
+        self.laser_calib_abort_button = QPushButton("Abort Laser Capture")
+        self.laser_calib_required_samples_spin = QSpinBox()
+        self.laser_calib_required_samples_spin.setRange(3, 300)
+        self.laser_calib_required_samples_spin.setValue(20)
+        self.laser_calib_use_l1_checkbox = QCheckBox("Use Laser 1")
+        self.laser_calib_use_l2_checkbox = QCheckBox("Use Laser 2")
+        self.laser_calib_use_l1_checkbox.setChecked(True)
+        self.calibration_run_laser_button = QPushButton("Run Laser Plane Calibration")
+
+        self.axis_calib_capture_button = QPushButton("Capture Axis Frame")
+        self.axis_calib_abort_button = QPushButton("Abort Axis Capture")
+        self.axis_calib_required_samples_spin = QSpinBox()
+        self.axis_calib_required_samples_spin.setRange(8, 300)
+        self.axis_calib_required_samples_spin.setValue(12)
+        self.calibration_run_axis_button = QPushButton("Run Turntable Axis Calibration")
+
+        self.calibration_validate_button = QPushButton("Validate / Report")
+        self.calibration_save_button = QPushButton("Save Full Calibration Bundle")
+        self.calibration_camera_count_label = QLabel("Camera captures: 0 / 25")
+        self.calibration_laser_count_label = QLabel("Laser captures: 0 / 20")
+        self.calibration_axis_count_label = QLabel("Axis captures: 0 / 12")
+        self.calibration_valid_count_label = QLabel("Camera invalid: 0")
+        self.calibration_invalid_count_label = QLabel("Laser invalid: 0, Axis invalid: 0")
+        self.calibration_reprojection_label = QLabel("Reprojection error: -")
+        self.calibration_stage_label = QLabel("Stage: idle")
+        self.calibration_instructions_label = QLabel("")
+        self.calibration_instructions_label.setWordWrap(True)
+
+        camera_capture_row = QWidget()
+        camera_capture_layout = QHBoxLayout(camera_capture_row)
+        camera_capture_layout.setContentsMargins(0, 0, 0, 0)
+        camera_capture_layout.addWidget(self.calibration_capture_button)
+        camera_capture_layout.addWidget(self.calibration_run_camera_button)
+
+        laser_capture_row = QWidget()
+        laser_capture_layout = QHBoxLayout(laser_capture_row)
+        laser_capture_layout.setContentsMargins(0, 0, 0, 0)
+        laser_capture_layout.addWidget(self.laser_calib_capture_button)
+        laser_capture_layout.addWidget(self.calibration_run_laser_button)
+
+        laser_controls_row = QWidget()
+        laser_controls_layout = QHBoxLayout(laser_controls_row)
+        laser_controls_layout.setContentsMargins(0, 0, 0, 0)
+        laser_controls_layout.addWidget(self.laser_calib_use_l1_checkbox)
+        laser_controls_layout.addWidget(self.laser_calib_use_l2_checkbox)
+        laser_controls_layout.addWidget(self.laser_calib_abort_button)
+
+        axis_capture_row = QWidget()
+        axis_capture_layout = QHBoxLayout(axis_capture_row)
+        axis_capture_layout.setContentsMargins(0, 0, 0, 0)
+        axis_capture_layout.addWidget(self.axis_calib_capture_button)
+        axis_capture_layout.addWidget(self.calibration_run_axis_button)
+        axis_capture_layout.addWidget(self.axis_calib_abort_button)
+
+        cf.addRow(self.calibration_start_session_button)
+        cf.addRow(self.calibration_lock_button)
+        cf.addRow(self.calibration_lock_status_label)
+        cf.addRow(self.calibration_abort_button)
+        cf.addRow("Camera valid target", self.calibration_required_samples_spin)
+        cf.addRow(camera_capture_row)
+        cf.addRow("Laser valid target", self.laser_calib_required_samples_spin)
+        cf.addRow(laser_controls_row)
+        cf.addRow(laser_capture_row)
+        cf.addRow("Axis valid target", self.axis_calib_required_samples_spin)
+        cf.addRow(axis_capture_row)
+        cf.addRow(self.calibration_validate_button)
+        cf.addRow(self.calibration_save_button)
+        cf.addRow(self.calibration_camera_count_label)
+        cf.addRow(self.calibration_laser_count_label)
+        cf.addRow(self.calibration_axis_count_label)
+        cf.addRow(self.calibration_valid_count_label)
+        cf.addRow(self.calibration_invalid_count_label)
+        cf.addRow(self.calibration_reprojection_label)
+        cf.addRow(self.calibration_stage_label)
+        cf.addRow(self.calibration_instructions_label)
+
+        self.calibration_view_mode_combo = QComboBox()
+        self.calibration_view_mode_combo.addItems(["Simple", "Advanced"])
+        self.calibration_simple_label = QLabel("-")
+        self.calibration_simple_label.setWordWrap(True)
+        self.calibration_advanced_text = QPlainTextEdit()
+        self.calibration_advanced_text.setReadOnly(True)
+        self.calibration_report_text = QPlainTextEdit()
+        self.calibration_report_text.setReadOnly(True)
+
+        recompute = QGroupBox("Recompute From Raw Images")
+        rf = QFormLayout(recompute)
+        self.calibration_reload_spectrum_button = QPushButton("Reload Spectrum_dial")
+        self.calibration_spectrum_status_label = QLabel("Spectrum_dial: -")
+        self.calibration_load_raw_button = QPushButton("Load Calibration Raw Images")
+        self.calibration_recompute_button = QPushButton("Recompute Calibration")
+        self.calibration_raw_info_label = QLabel("Raw images: -")
+        self.calibration_recompute_status_label = QLabel("-")
+        self.calibration_recompute_button.setEnabled(False)
+        rf.addRow(self.calibration_reload_spectrum_button)
+        rf.addRow(self.calibration_spectrum_status_label)
+        rf.addRow(self.calibration_load_raw_button)
+        rf.addRow(self.calibration_recompute_button)
+        rf.addRow(self.calibration_raw_info_label)
+        rf.addRow(self.calibration_recompute_status_label)
+
+        layout.addWidget(board)
+        layout.addWidget(workflow)
+        layout.addWidget(recompute)
+        layout.addWidget(self.calibration_view_mode_combo)
+        layout.addWidget(self.calibration_simple_label)
+        layout.addWidget(self.calibration_advanced_text)
+        layout.addWidget(self.calibration_report_text, 1)
+        return tab
+
+    def _build_esp_tab(self) -> QWidget:
+        tab = QWidget()
+        layout = QVBoxLayout(tab)
+
+        serial = QGroupBox("Serial")
+        sf = QFormLayout(serial)
+        self.esp_port_combo = QComboBox()
+        self.esp_refresh_ports_button = QPushButton("Refresh")
+        self.esp_connect_button = QPushButton("Connect ESP")
+        self.esp_disconnect_button = QPushButton("Disconnect ESP")
+        self.esp_status_button = QPushButton("STATUS")
+        self.esp_status_label = QLabel("Disconnected")
+        port_row = QWidget()
+        pl = QHBoxLayout(port_row)
+        pl.setContentsMargins(0, 0, 0, 0)
+        pl.addWidget(self.esp_port_combo)
+        pl.addWidget(self.esp_refresh_ports_button)
+        conn_row = QWidget()
+        cl = QHBoxLayout(conn_row)
+        cl.setContentsMargins(0, 0, 0, 0)
+        cl.addWidget(self.esp_connect_button)
+        cl.addWidget(self.esp_disconnect_button)
+        cl.addWidget(self.esp_status_button)
+        sf.addRow("Port", port_row)
+        sf.addRow(conn_row)
+        sf.addRow("ESP", self.esp_status_label)
+
+        motor = QGroupBox("Motor Test Bench")
+        mf = QFormLayout(motor)
+        self.esp_microstep_combo = QComboBox()
+        self.esp_microstep_combo.addItems(["1", "2", "4", "8", "16"])
+        self.esp_microstep_combo.setCurrentText("16")
+        self.esp_direction_combo = QComboBox()
+        self.esp_direction_combo.addItems(["CW (1)", "CCW (0)"])
+        self.esp_pulse_us_spin = QSpinBox()
+        self.esp_pulse_us_spin.setRange(10, 5000)
+        self.esp_pulse_us_spin.setValue(700)
+        self.esp_settle_ms_spin = QSpinBox()
+        self.esp_settle_ms_spin.setRange(0, 5000)
+        self.esp_settle_ms_spin.setValue(200)
+        self.esp_motor_steps_rev_spin = QSpinBox()
+        self.esp_motor_steps_rev_spin.setRange(50, 10000)
+        self.esp_motor_steps_rev_spin.setValue(200)
+        self.esp_step_n_spin = QSpinBox()
+        self.esp_step_n_spin.setRange(1, 500000)
+        self.esp_step_n_spin.setValue(25)
+        self.esp_apply_motor_button = QPushButton("Apply Microstep + Direction")
+        self.esp_step_n_button = QPushButton("STEP N")
+        self.esp_1rev_cw_button = QPushButton("1 rev CW")
+        self.esp_1rev_ccw_button = QPushButton("1 rev CCW")
+        self.esp_motor_enable_button = QPushButton("Enable motor")
+        self.esp_motor_disable_button = QPushButton("Disable motor")
+        self.esp_sleep_on_button = QPushButton("Sleep ON")
+        self.esp_sleep_off_button = QPushButton("Sleep OFF")
+        self.esp_reset_driver_button = QPushButton("Reset driver")
+        row1 = QWidget()
+        r1 = QHBoxLayout(row1); r1.setContentsMargins(0, 0, 0, 0)
+        r1.addWidget(self.esp_step_n_button); r1.addWidget(self.esp_1rev_cw_button); r1.addWidget(self.esp_1rev_ccw_button)
+        row2 = QWidget()
+        r2 = QHBoxLayout(row2); r2.setContentsMargins(0, 0, 0, 0)
+        r2.addWidget(self.esp_motor_enable_button); r2.addWidget(self.esp_motor_disable_button)
+        r2.addWidget(self.esp_sleep_on_button); r2.addWidget(self.esp_sleep_off_button); r2.addWidget(self.esp_reset_driver_button)
+        mf.addRow("Microstep", self.esp_microstep_combo)
+        mf.addRow("Direction", self.esp_direction_combo)
+        mf.addRow("Pulse us", self.esp_pulse_us_spin)
+        mf.addRow("Settle ms", self.esp_settle_ms_spin)
+        mf.addRow("Steps/rev", self.esp_motor_steps_rev_spin)
+        mf.addRow("Step N", self.esp_step_n_spin)
+        mf.addRow(self.esp_apply_motor_button)
+        mf.addRow(row1)
+        mf.addRow(row2)
+
+        laser = QGroupBox("Laser / Buzzer / LED")
+        lf = QFormLayout(laser)
+        self.esp_lasers_master_toggle = QCheckBox("Both Lasers (priority)")
+        self.esp_l1_toggle = QCheckBox("Laser 1")
+        self.esp_l2_toggle = QCheckBox("Laser 2")
+        self.esp_blink_count_spin = QSpinBox()
+        self.esp_blink_count_spin.setRange(1, 20)
+        self.esp_blink_count_spin.setValue(3)
+        self.esp_blink_delay_spin = QSpinBox()
+        self.esp_blink_delay_spin.setRange(50, 2000)
+        self.esp_blink_delay_spin.setValue(200)
+        self.esp_blink_l1_checkbox = QCheckBox("Blink L1")
+        self.esp_blink_l1_checkbox.setChecked(True)
+        self.esp_blink_l2_checkbox = QCheckBox("Blink L2")
+        self.esp_blink_l2_checkbox.setChecked(True)
+        self.esp_blink_button = QPushButton("Blink Test")
+        self.esp_buzz_ms_spin = QSpinBox()
+        self.esp_buzz_ms_spin.setRange(10, 5000)
+        self.esp_buzz_ms_spin.setValue(150)
+        self.esp_buzz_button = QPushButton("Buzzer Test")
+        self.esp_led_toggle = QCheckBox("LED")
+        self.esp_full_test_button = QPushButton("Full Test")
+        lrow = QWidget()
+        ll = QHBoxLayout(lrow); ll.setContentsMargins(0, 0, 0, 0)
+        ll.addWidget(self.esp_lasers_master_toggle)
+        ll.addWidget(self.esp_l1_toggle)
+        ll.addWidget(self.esp_l2_toggle)
+        brow = QWidget()
+        bl = QHBoxLayout(brow); bl.setContentsMargins(0, 0, 0, 0)
+        bl.addWidget(self.esp_blink_l1_checkbox); bl.addWidget(self.esp_blink_l2_checkbox)
+        bl.addWidget(QLabel("Count")); bl.addWidget(self.esp_blink_count_spin)
+        bl.addWidget(QLabel("Delay")); bl.addWidget(self.esp_blink_delay_spin); bl.addWidget(self.esp_blink_button)
+        mrow = QWidget()
+        ml = QHBoxLayout(mrow); ml.setContentsMargins(0, 0, 0, 0)
+        ml.addWidget(self.esp_buzz_button)
+        ml.addWidget(self.esp_led_toggle)
+        ml.addWidget(self.esp_full_test_button)
+        lf.addRow(lrow)
+        lf.addRow(brow)
+        lf.addRow("Buzzer ms", self.esp_buzz_ms_spin)
+        lf.addRow(mrow)
+
+        self.esp_log = QPlainTextEdit()
+        self.esp_log.setReadOnly(True)
+        self.esp_log.setPlaceholderText("ESP test bench log")
+
+        layout.addWidget(serial)
+        layout.addWidget(motor)
+        layout.addWidget(laser)
+        layout.addWidget(self.esp_log, 1)
+        return tab
+
+    def _build_scan_tab(self) -> QWidget:
+        tab = QWidget()
+        layout = QVBoxLayout(tab)
+
+        load = QGroupBox("Full Calibration Required")
+        lf = QFormLayout(load)
+        self.scan_load_bundle_button = QPushButton("Load Full Calibration Output")
+        self.scan_bundle_status_banner = QLabel("No calibration loaded.")
+        self.scan_bundle_status_banner.setWordWrap(True)
+        self.scan_bundle_label = QLabel("Loaded calibration: -")
+        self.scan_bundle_label.setWordWrap(True)
+        self.scan_bundle_cam_label = QLabel("Camera: -")
+        self.scan_bundle_laser_label = QLabel("Laser: -")
+        self.scan_bundle_axis_label = QLabel("Axis: -")
+        self.scan_bundle_meta_label = QLabel("Meta: -")
+        self.scan_bundle_meta_label.setWordWrap(True)
+        self.scan_bundle_laser_label.setWordWrap(True)
+        lf.addRow(self.scan_load_bundle_button)
+        lf.addRow(self.scan_bundle_status_banner)
+        lf.addRow(self.scan_bundle_label)
+        lf.addRow(self.scan_bundle_cam_label)
+        lf.addRow(self.scan_bundle_laser_label)
+        lf.addRow(self.scan_bundle_axis_label)
+        lf.addRow(self.scan_bundle_meta_label)
+        lf.addRow(QLabel("Full expected inner-corner pattern must be visible; clipped boards are invalid."))
+
+        setup = QGroupBox("Scan Setup")
+        sf = QFormLayout(setup)
+        self.scan_microstep_combo = QComboBox()
+        self.scan_microstep_combo.addItems(["1", "2", "4", "8", "16"])
+        self.scan_microstep_combo.setCurrentText("16")
+        self.scan_motor_steps_rev_spin = QSpinBox()
+        self.scan_motor_steps_rev_spin.setRange(50, 10000)
+        self.scan_motor_steps_rev_spin.setValue(200)
+        self.scan_pulse_us_spin = QSpinBox()
+        self.scan_pulse_us_spin.setRange(10, 5000)
+        self.scan_pulse_us_spin.setValue(700)
+        self.scan_settle_ms_spin = QSpinBox()
+        self.scan_settle_ms_spin.setRange(0, 5000)
+        self.scan_settle_ms_spin.setValue(200)
+        self.scan_step_per_capture_spin = QSpinBox()
+        self.scan_step_per_capture_spin.setRange(1, 10000)
+        self.scan_step_per_capture_spin.setValue(25)
+        self.scan_frames_per_rev_spin = QSpinBox()
+        self.scan_frames_per_rev_spin.setRange(4, 5000)
+        self.scan_frames_per_rev_spin.setValue(400)
+        self.scan_step_mode_combo = QComboBox()
+        self.scan_step_mode_combo.addItems(["Steps per frame", "Frames per revolution"])
+        self.scan_use_400_button = QPushButton("400 imgs/rev")
+        self.scan_use_800_button = QPushButton("800 imgs/rev")
+        self.scan_step_test_button = QPushButton("Test 1 Frame Step")
+        for btn in (self.scan_use_400_button, self.scan_use_800_button, self.scan_step_test_button):
+            btn.setFixedWidth(130)
+        self.scan_rotation_deg_spin = QDoubleSpinBox()
+        self.scan_rotation_deg_spin.setRange(1.0, 3600.0)
+        self.scan_rotation_deg_spin.setValue(360.0)
+        self.scan_rotation_deg_spin.setSuffix(" deg")
+        self.scan_step_info_label = QLabel("Scan geometry: -")
+        self.scan_step_info_label.setWordWrap(True)
+        self.scan_step_limit_label = QLabel("Driver limit: -")
+        self.scan_step_limit_label.setWordWrap(True)
+        self.scan_direction_combo = QComboBox()
+        self.scan_direction_combo.addItems(["CW (1)", "CCW (0)"])
+        self.scan_use_l1_checkbox = QCheckBox("Use Laser 1")
+        self.scan_use_l1_checkbox.setChecked(True)
+        self.scan_use_l2_checkbox = QCheckBox("Use Laser 2")
+        self.scan_capture_ref_checkbox = QCheckBox("Capture laser OFF reference frame per step (recommended)")
+        self.scan_capture_ref_checkbox.setChecked(True)
+        preset_row = QWidget()
+        preset_layout = QHBoxLayout(preset_row)
+        preset_layout.setContentsMargins(0, 0, 0, 0)
+        preset_layout.setSpacing(8)
+        preset_layout.addWidget(self.scan_use_400_button)
+        preset_layout.addWidget(self.scan_use_800_button)
+        preset_layout.addWidget(self.scan_step_test_button)
+        preset_layout.addStretch(1)
+        sf.addRow("Driver microstep mode", self.scan_microstep_combo)
+        sf.addRow("Motor full steps / revolution", self.scan_motor_steps_rev_spin)
+        sf.addRow("Step pulse width (us)", self.scan_pulse_us_spin)
+        sf.addRow("Settle delay after step (ms)", self.scan_settle_ms_spin)
+        sf.addRow("Frame spacing mode", self.scan_step_mode_combo)
+        sf.addRow("Motor microsteps per image", self.scan_step_per_capture_spin)
+        sf.addRow("Target images per revolution", self.scan_frames_per_rev_spin)
+        sf.addRow("Quick image presets", preset_row)
+        sf.addRow("Total rotation to capture", self.scan_rotation_deg_spin)
+        sf.addRow("Motor direction", self.scan_direction_combo)
+        sf.addRow(self.scan_step_info_label)
+        sf.addRow(self.scan_step_limit_label)
+        sf.addRow(self.scan_use_l1_checkbox)
+        sf.addRow(self.scan_use_l2_checkbox)
+        sf.addRow(self.scan_capture_ref_checkbox)
+
+        run = QGroupBox("3D Scan Workflow")
+        rf = QFormLayout(run)
+        self.scan_lock_button = QPushButton("Lock Camera Now")
+        self.scan_lock_status_label = QLabel("Camera lock: -")
+        self.scan_start_button = QPushButton("Start Scan")
+        self.scan_abort_button = QPushButton("Stop / Abort")
+        for btn in (self.scan_lock_button, self.scan_start_button, self.scan_abort_button):
+            btn.setFixedWidth(140)
+        row = QWidget()
+        rl = QHBoxLayout(row); rl.setContentsMargins(0, 0, 0, 0)
+        rl.addWidget(self.scan_start_button); rl.addWidget(self.scan_abort_button)
+        rl.addStretch(1)
+        self.scan_progress_label = QLabel("Progress: 0%")
+        self.scan_step_label = QLabel("Step: 0/0")
+        self.scan_status_label = QLabel("Idle")
+        rf.addRow(self.scan_lock_button)
+        rf.addRow(self.scan_lock_status_label)
+        rf.addRow(row)
+        rf.addRow(self.scan_progress_label)
+        rf.addRow(self.scan_step_label)
+        rf.addRow(self.scan_status_label)
+
+        self.scan_log = QPlainTextEdit()
+        self.scan_log.setReadOnly(True)
+        self.scan_log.setPlaceholderText("Pre-flight and scan log")
+
+        layout.addWidget(load)
+        layout.addWidget(setup)
+        layout.addWidget(run)
+        layout.addWidget(self.scan_log, 1)
+        return tab
+
+    def _build_calculation_tab(self) -> QWidget:
+        tab = QWidget()
+        layout = QVBoxLayout(tab)
+
+        src = QGroupBox("Load Scan Folder")
+        sf = QFormLayout(src)
+        self.calc_scan_dir_input = QLineEdit(str(scans_root()))
+        self.calc_scan_browse_button = QPushButton("Browse Scan Folder")
+        self.calc_scan_load_button = QPushButton("Load Scan")
+        self.calc_scan_json_label = QLabel("scan.json: -")
+        self.calc_scan_summary_label = QLabel("Scan summary: -")
+        self.calc_scan_summary_label.setWordWrap(True)
+        self.calc_calibration_label = QLabel("Calibration: -")
+        self.calc_calibration_label.setWordWrap(True)
+        self.calc_status_banner = QLabel("Load scan dataset to start.")
+        self.calc_status_banner.setWordWrap(True)
+        row = QWidget()
+        rl = QHBoxLayout(row)
+        rl.setContentsMargins(0, 0, 0, 0)
+        rl.addWidget(self.calc_scan_dir_input)
+        rl.addWidget(self.calc_scan_browse_button)
+        rl.addWidget(self.calc_scan_load_button)
+        sf.addRow("Dataset", row)
+        sf.addRow(self.calc_scan_json_label)
+        sf.addRow(self.calc_scan_summary_label)
+        sf.addRow(self.calc_calibration_label)
+        sf.addRow(self.calc_status_banner)
+
+        preview = QGroupBox("Preview Stripe Extraction")
+        pf = QFormLayout(preview)
+        self.calc_preview_frame_index_spin = QSpinBox()
+        self.calc_preview_frame_index_spin.setRange(0, 1000000)
+        self.calc_threshold_scale_spin = QDoubleSpinBox()
+        self.calc_threshold_scale_spin.setRange(0.2, 2.0)
+        self.calc_threshold_scale_spin.setSingleStep(0.05)
+        self.calc_threshold_scale_spin.setValue(0.9)
+        self.calc_percentile_spin = QDoubleSpinBox()
+        self.calc_percentile_spin.setRange(80.0, 99.9)
+        self.calc_percentile_spin.setSingleStep(0.1)
+        self.calc_percentile_spin.setValue(97.0)
+        self.calc_min_area_spin = QSpinBox()
+        self.calc_min_area_spin.setRange(5, 5000)
+        self.calc_min_area_spin.setValue(90)
+        self.calc_bottom_ignore_spin = QDoubleSpinBox()
+        self.calc_bottom_ignore_spin.setRange(0.0, 0.8)
+        self.calc_bottom_ignore_spin.setSingleStep(0.01)
+        self.calc_bottom_ignore_spin.setValue(0.25)
+        self.calc_jump_threshold_spin = QDoubleSpinBox()
+        self.calc_jump_threshold_spin.setRange(1.0, 80.0)
+        self.calc_jump_threshold_spin.setSingleStep(1.0)
+        self.calc_jump_threshold_spin.setValue(14.0)
+        self.calc_preview_button = QPushButton("Preview Extraction")
+        self.calc_apply_config_button = QPushButton("Save Extraction Config to scan.json")
+        c_row = QWidget()
+        cl = QHBoxLayout(c_row)
+        cl.setContentsMargins(0, 0, 0, 0)
+        cl.addWidget(self.calc_preview_button)
+        cl.addWidget(self.calc_apply_config_button)
+        self.calc_preview_label = QLabel("Preview: -")
+        self.calc_preview_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.calc_preview_label.setMinimumHeight(260)
+        self.calc_preview_label.setStyleSheet("background:#11131a;color:#d7dae3;border:1px solid #2a2f3c;")
+        self.calc_preview_metrics = QPlainTextEdit()
+        self.calc_preview_metrics.setReadOnly(True)
+        self.calc_preview_metrics.setMaximumBlockCount(200)
+        pf.addRow("Frame index", self.calc_preview_frame_index_spin)
+        pf.addRow("Threshold scale", self.calc_threshold_scale_spin)
+        pf.addRow("Intensity percentile", self.calc_percentile_spin)
+        pf.addRow("Min component area", self.calc_min_area_spin)
+        pf.addRow("Bottom ignore fraction", self.calc_bottom_ignore_spin)
+        pf.addRow("Jump threshold px", self.calc_jump_threshold_spin)
+        pf.addRow(c_row)
+        pf.addRow(self.calc_preview_label)
+        pf.addRow(self.calc_preview_metrics)
+
+        calc = QGroupBox("Compute Point Cloud")
+        cf = QFormLayout(calc)
+        self.calc_flip_rotation_checkbox = QCheckBox("Flip rotation direction")
+        self.calc_export_xyz_checkbox = QCheckBox("Export XYZ in addition to PLY")
+        self.calc_save_debug_checkbox = QCheckBox("Save Debug Stage Images")
+        self.calc_save_debug_checkbox.setChecked(True)
+        self.calc_delete_raw_checkbox = QCheckBox("Delete raw images after export")
+        self.calc_voxel_mm_spin = QDoubleSpinBox()
+        self.calc_voxel_mm_spin.setRange(0.0, 5.0)
+        self.calc_voxel_mm_spin.setSingleStep(0.05)
+        self.calc_voxel_mm_spin.setValue(0.0)
+        self.calc_voxel_mm_spin.setSuffix(" mm")
+        self.calc_compute_button = QPushButton("Compute Point Cloud")
+        self.calc_progress_label = QLabel("Progress: 0%")
+        self.calc_compute_status = QLabel("Status: idle")
+        self.calc_compute_status.setWordWrap(True)
+        self.calc_log = QPlainTextEdit()
+        self.calc_log.setReadOnly(True)
+        self.calc_log.setPlaceholderText("Calculation log")
+        cf.addRow(self.calc_flip_rotation_checkbox)
+        cf.addRow(self.calc_export_xyz_checkbox)
+        cf.addRow(self.calc_save_debug_checkbox)
+        cf.addRow(self.calc_delete_raw_checkbox)
+        cf.addRow("Voxel size", self.calc_voxel_mm_spin)
+        cf.addRow(self.calc_compute_button)
+        cf.addRow(self.calc_progress_label)
+        cf.addRow(self.calc_compute_status)
+        cf.addRow(self.calc_log)
+
+        layout.addWidget(src)
+        layout.addWidget(preview)
+        layout.addWidget(calc, 1)
+        return tab
+
+    def _bind_events(self) -> None:
+        self.source_combo.currentTextChanged.connect(self._on_source_changed)
+        self.connect_button.clicked.connect(self._connect_camera)
+        self.disconnect_button.clicked.connect(self._disconnect_camera)
+        self.remote_refresh_button.clicked.connect(self._refresh_remote_status)
+        self.capture_button.clicked.connect(self._capture_frame)
+        self.capture_shortcut.activated.connect(self._capture_frame)
+        self.image_format_combo.currentTextChanged.connect(self._on_image_format_changed)
+
+        self.remote_zoom_apply.clicked.connect(self._apply_remote_zoom)
+        self.remote_zoom_06_button.clicked.connect(lambda: self._apply_remote_zoom_value(0.6))
+        self.remote_zoom_10_button.clicked.connect(lambda: self._apply_remote_zoom_value(1.0))
+        self.remote_zoom_20_button.clicked.connect(lambda: self._apply_remote_zoom_value(2.0))
+        self.open_preview_button.clicked.connect(self._open_live_preview)
+        self.remote_af_once_button.clicked.connect(lambda: self._remote_cmd(self.camera.remote_focus_af_once))
+        self.focus_lock_checkbox.toggled.connect(lambda v: self._remote_cmd(lambda: self.camera.remote_set_focus_lock(v)))
+        self.remote_exposure_lock_checkbox.toggled.connect(
+            lambda v: self._remote_cmd(lambda: self.camera.remote_set_exposure_lock(v))
+        )
+        self.remote_exposure_apply.clicked.connect(
+            lambda: self._remote_cmd(lambda: self.camera.remote_set_exposure_offset(self.remote_exposure_offset_spin.value()))
+        )
+        self.remote_wb_lock_checkbox.toggled.connect(
+            lambda v: self._remote_cmd(lambda: self.camera.remote_set_white_balance_lock(v))
+        )
+        self.remote_capture_quality_apply.clicked.connect(
+            lambda: self._remote_cmd(
+                lambda: self.camera.remote_set_capture_quality(self.remote_capture_quality_spin.value())
+            )
+        )
+        self.remote_apply_preset_button.clicked.connect(lambda: self._remote_cmd(self.camera.remote_apply_laser_preset))
+
+        self.calibration_start_session_button.clicked.connect(self._start_calibration_session)
+        self.calibration_lock_button.clicked.connect(self._lock_camera_for_calibration)
+        self.calibration_abort_button.clicked.connect(self._abort_calibration_phase)
+        self.calibration_capture_button.clicked.connect(self._capture_calibration_frame_with_delay)
+        self.calibration_run_camera_button.clicked.connect(self._run_camera_calibration)
+        self.calibration_run_laser_button.clicked.connect(self._run_laser_calibration)
+        self.calibration_run_axis_button.clicked.connect(self._run_axis_calibration)
+        self.calibration_validate_button.clicked.connect(self._validate_calibration)
+        self.calibration_save_button.clicked.connect(self._save_calibration_bundle)
+        self.calibration_reload_spectrum_button.clicked.connect(self._reload_spectrum_dial)
+        self.calibration_load_raw_button.clicked.connect(self._load_calibration_raw_images)
+        self.calibration_recompute_button.clicked.connect(self._recompute_calibration_from_raw)
+        self.laser_calib_abort_button.clicked.connect(self._abort_laser_calibration_capture)
+        self.laser_calib_capture_button.clicked.connect(self._capture_laser_calibration_frame)
+        self.axis_calib_abort_button.clicked.connect(self._abort_axis_calibration_capture)
+        self.axis_calib_capture_button.clicked.connect(self._capture_axis_calibration_frame)
+        self.calibration_view_mode_combo.currentTextChanged.connect(self._update_calib_views)
+
+        self.esp_refresh_ports_button.clicked.connect(self._refresh_esp_ports)
+        self.esp_connect_button.clicked.connect(self._connect_esp)
+        self.esp_disconnect_button.clicked.connect(self._disconnect_esp)
+        self.esp_status_button.clicked.connect(lambda: self._queue_esp("STATUS", self.esp.status))
+        self.esp_apply_motor_button.clicked.connect(self._queue_apply_motor)
+        self.esp_step_n_button.clicked.connect(self._queue_step_n)
+        self.esp_1rev_cw_button.clicked.connect(lambda: self._queue_1rev(1))
+        self.esp_1rev_ccw_button.clicked.connect(lambda: self._queue_1rev(0))
+        self.esp_motor_enable_button.clicked.connect(lambda: self._queue_esp("Enable motor", lambda: self.esp.enable_motor(True)))
+        self.esp_motor_disable_button.clicked.connect(lambda: self._queue_esp("Disable motor", lambda: self.esp.enable_motor(False)))
+        self.esp_sleep_on_button.clicked.connect(lambda: self._queue_esp("Sleep on", lambda: self.esp.sleep_motor(True)))
+        self.esp_sleep_off_button.clicked.connect(lambda: self._queue_esp("Sleep off", lambda: self.esp.sleep_motor(False)))
+        self.esp_reset_driver_button.clicked.connect(lambda: self._queue_esp("Reset driver", self.esp.reset_driver))
+        self.esp_lasers_master_toggle.toggled.connect(self._on_lasers_master_toggled)
+        self.esp_l1_toggle.toggled.connect(lambda state: self._on_laser_toggle_changed(1, state))
+        self.esp_l2_toggle.toggled.connect(lambda state: self._on_laser_toggle_changed(2, state))
+        self.esp_blink_button.clicked.connect(self._queue_blink_test)
+        self.esp_buzz_button.clicked.connect(lambda: self._queue_esp("Buzzer", lambda: self.esp.buzz(self.esp_buzz_ms_spin.value())))
+        self.esp_led_toggle.toggled.connect(self._on_led_toggled)
+        self.esp_full_test_button.clicked.connect(self._queue_full_test)
+
+        self.scan_load_bundle_button.clicked.connect(self._load_scan_bundle)
+        self.scan_start_button.clicked.connect(self._start_scan)
+        self.scan_abort_button.clicked.connect(self._abort_scan)
+        self.scan_lock_button.clicked.connect(self._lock_camera_for_scan)
+        self.scan_step_mode_combo.currentTextChanged.connect(self._update_scan_step_mode_controls)
+        self.scan_microstep_combo.currentTextChanged.connect(self._refresh_scan_setup_info)
+        self.scan_motor_steps_rev_spin.valueChanged.connect(lambda _v: self._refresh_scan_setup_info())
+        self.scan_step_per_capture_spin.valueChanged.connect(lambda _v: self._refresh_scan_setup_info())
+        self.scan_frames_per_rev_spin.valueChanged.connect(lambda _v: self._refresh_scan_setup_info())
+        self.scan_use_400_button.clicked.connect(lambda: self._set_scan_target_images_per_rev(400))
+        self.scan_use_800_button.clicked.connect(lambda: self._set_scan_target_images_per_rev(800))
+        self.scan_step_test_button.clicked.connect(self._queue_scan_step_test)
+
+        self.calc_scan_browse_button.clicked.connect(self._choose_calc_scan_dir)
+        self.calc_scan_load_button.clicked.connect(self._load_calc_scan_dataset)
+        self.calc_preview_button.clicked.connect(self._preview_stripe_extraction)
+        self.calc_apply_config_button.clicked.connect(self._save_extraction_config_to_scan)
+        self.calc_compute_button.clicked.connect(self._compute_point_cloud_from_loaded_scan)
+        self.tabs.currentChanged.connect(self._on_tab_changed)
+
+    def _load_prefs(self) -> None:
+        self.source_combo.setCurrentText(str(self.settings.value("source_type", "IP Camera URL")))
+        self.ip_url_input.setText(str(self.settings.value("ip_url", "http://192.168.1.64:8088")))
+        self.image_format_combo.setCurrentText(str(self.settings.value("image_format", "png")))
+        self.auto_increment_checkbox.setChecked(str(self.settings.value("auto_increment", "true")).lower() == "true")
+        self.rotate_capture_checkbox.setChecked(str(self.settings.value("rotate_capture", "true")).lower() == "true")
+        self.remote_capture_quality_spin.setValue(int(self.settings.value("remote_capture_quality", 95)))
+        self.calibration_output_name_input.setText(
+            str(self.settings.value("calibration_output_name", "my_full_calibration"))
+        )
+        self.calibration_delete_images_checkbox.setChecked(
+            str(self.settings.value("calibration_delete_images", "true")).lower() == "true"
+        )
+        self.axis_calib_required_samples_spin.setValue(int(self.settings.value("axis_required_samples", 12)))
+        self.scan_step_mode_combo.setCurrentText(str(self.settings.value("scan_step_mode", "Steps per frame")))
+        self.scan_frames_per_rev_spin.setValue(int(self.settings.value("scan_frames_per_rev", 400)))
+        self.scan_capture_ref_checkbox.setChecked(
+            str(self.settings.value("scan_capture_laser_off_reference", "true")).lower() == "true"
+        )
+        self._update_scan_step_mode_controls()
+
+    def _save_prefs(self) -> None:
+        self.settings.setValue("source_type", self.source_combo.currentText())
+        self.settings.setValue("ip_url", self.ip_url_input.text().strip())
+        self.settings.setValue("image_format", self.image_format_combo.currentText())
+        self.settings.setValue("auto_increment", str(self.auto_increment_checkbox.isChecked()).lower())
+        self.settings.setValue("rotate_capture", str(self.rotate_capture_checkbox.isChecked()).lower())
+        self.settings.setValue("remote_capture_quality", int(self.remote_capture_quality_spin.value()))
+        self.settings.setValue("calibration_output_name", self.calibration_output_name_input.text().strip())
+        self.settings.setValue("calibration_delete_images", str(self.calibration_delete_images_checkbox.isChecked()).lower())
+        self.settings.setValue("axis_required_samples", int(self.axis_calib_required_samples_spin.value()))
+        self.settings.setValue("scan_step_mode", self.scan_step_mode_combo.currentText())
+        self.settings.setValue("scan_frames_per_rev", int(self.scan_frames_per_rev_spin.value()))
+        self.settings.setValue(
+            "scan_capture_laser_off_reference",
+            str(self.scan_capture_ref_checkbox.isChecked()).lower(),
+        )
+        self.settings.sync()
+
+    def _on_source_changed(self, value: str) -> None:
+        self.ip_url_input.setEnabled(value == "IP Camera URL")
+
+    def _append_calc_log(self, text: str) -> None:
+        stamp = time.strftime("%H:%M:%S")
+        self.calc_log_lines.append(f"[{stamp}] {text}")
+        self.calc_log_lines = self.calc_log_lines[-300:]
+        self._set_log_text_autoscroll(self.calc_log, "\n".join(self.calc_log_lines))
+
+    @staticmethod
+    def _set_log_text_autoscroll(widget: QPlainTextEdit, text: str) -> None:
+        widget.setPlainText(text)
+        widget.moveCursor(QTextCursor.MoveOperation.End)
+        widget.ensureCursorVisible()
+        sb = widget.verticalScrollBar()
+        sb.setValue(sb.maximum())
+
+    def _choose_calc_scan_dir(self) -> None:
+        p = QFileDialog.getExistingDirectory(self, "Select scan folder", str(scans_root()))
+        if not p:
+            return
+        self.calc_scan_dir_input.setText(p)
+
+    def _load_calibration_payload_file(self, path: Path) -> tuple[Optional[dict[str, Any]], str]:
+        if not path.exists():
+            return None, f"Calibration file not found: {path}"
+        try:
+            payload = json.loads(path.read_text(encoding="utf-8"))
+        except Exception as exc:  # noqa: BLE001
+            return None, f"Failed to parse calibration file: {exc}"
+        if not isinstance(payload, dict):
+            return None, "Calibration JSON is invalid."
+        return payload, ""
+
+    def _detect_calibration_for_scan(self, scan_data: dict[str, Any], scan_json_path: Path) -> tuple[Optional[Path], str]:
+        ref = scan_data.get("calibration_ref") or {}
+        candidates: list[Path] = []
+        ref_json = str(ref.get("calibration_json_path") or "").strip()
+        if ref_json:
+            p = Path(ref_json)
+            if not p.is_absolute():
+                p = datasets_root() / p
+            candidates.append(p)
+        ref_folder = str(ref.get("calibration_folder") or "").strip()
+        if ref_folder:
+            p = Path(ref_folder)
+            if not p.is_absolute():
+                p = datasets_root() / p
+            candidates.append(p / "calibration.json")
+        ref_path = str(ref.get("path") or "").strip()
+        if ref_path:
+            p = Path(ref_path)
+            candidates.append(p if p.name.lower() == "calibration.json" else (p / "calibration.json"))
+
+        for cand in candidates:
+            if cand.exists():
+                return cand, ""
+
+        # Fallback: search near dataset and project calibration root.
+        local_candidates = list(scan_json_path.parent.glob("**/calibration.json"))
+        if local_candidates:
+            return local_candidates[0], ""
+        root_candidates = list(calibration_root().glob("**/calibration.json"))
+        if root_candidates:
+            return root_candidates[0], ""
+        return None, "Calibration auto-detection failed."
+
+    def _load_calc_scan_dataset(self) -> None:
+        selected = Path(self.calc_scan_dir_input.text().strip())
+        if not str(selected):
+            self.calc_status_banner.setText("Pick a scan folder first.")
+            return
+        scan_json_path = discover_scan_json(selected)
+        if scan_json_path is None:
+            self.calc_status_banner.setText("Could not find scan.json in selected directory.")
+            self.statusBar().showMessage("scan.json not found.", 4000)
+            return
+        scan_data, err = load_scan_data(scan_json_path)
+        if scan_data is None:
+            self.calc_status_banner.setText(err)
+            self.statusBar().showMessage(err, 5000)
+            return
+        frame_list = scan_data.get("frame_list") or []
+        if not isinstance(frame_list, list) or not frame_list:
+            self.calc_status_banner.setText("scan.json has no frame_list.")
+            self.statusBar().showMessage("scan.json has no frame_list.", 4000)
+            return
+
+        calibration_path, detect_err = self._detect_calibration_for_scan(scan_data, scan_json_path)
+        calibration_payload: Optional[dict[str, Any]] = None
+        if calibration_path is not None:
+            calibration_payload, parse_err = self._load_calibration_payload_file(calibration_path)
+            if calibration_payload is None:
+                detect_err = parse_err
+        if calibration_payload is None:
+            picked, _ = QFileDialog.getOpenFileName(
+                self,
+                "Select calibration.json",
+                str(calibration_root()),
+                "Calibration JSON (*.json)",
+            )
+            if not picked:
+                self.calc_status_banner.setText(
+                    "Calibration not loaded. Point cloud compute is disabled until calibration is selected."
+                )
+                self.statusBar().showMessage(detect_err or "Calibration not loaded.", 4500)
+                self.calc_scan_json_path = scan_json_path
+                self.calc_scan_data = scan_data
+                self.calc_calibration_path = None
+                self.calc_calibration_payload = None
+                self._update_calc_controls()
+                return
+            calibration_path = Path(picked)
+            calibration_payload, parse_err = self._load_calibration_payload_file(calibration_path)
+            if calibration_payload is None:
+                self.statusBar().showMessage(parse_err, 5000)
+                self.calc_status_banner.setText(parse_err)
+                self._update_calc_controls()
+                return
+
+        self.calc_scan_json_path = scan_json_path
+        self.calc_scan_data = scan_data
+        self.calc_calibration_path = calibration_path
+        self.calc_calibration_payload = calibration_payload
+
+        self.calc_scan_json_label.setText(f"scan.json: {scan_json_path}")
+        self.calc_scan_summary_label.setText(
+            f"frames={len(frame_list)}, completed={bool(scan_data.get('completed', False))}, "
+            f"images_dir={(scan_json_path.parent / 'images')}"
+        )
+        self.calc_preview_frame_index_spin.setMaximum(max(0, len(frame_list) - 1))
+        self.calc_preview_frame_index_spin.setValue(0)
+        self._apply_extraction_config_to_ui(
+            StripeExtractionConfig.from_dict(scan_data.get("extraction_config"))
+        )
+
+        if isinstance(calibration_payload, dict):
+            valid, reason, warnings = self._validate_loaded_full_bundle(calibration_payload)
+            self.calc_calibration_label.setText(
+                f"Calibration: {calibration_path}\nvalid_full={valid}, reason={'-' if valid else reason}"
+            )
+            if valid:
+                warning_text = (" warnings: " + "; ".join(warnings)) if warnings else ""
+                self.calc_status_banner.setText(f"Dataset ready for calculation.{warning_text}")
+            else:
+                self.calc_status_banner.setText(f"Calibration invalid: {reason}")
+        else:
+            self.calc_calibration_label.setText("Calibration: -")
+            self.calc_status_banner.setText("Calibration missing.")
+        self._append_calc_log(f"Loaded dataset: {scan_json_path}")
+        self._update_calc_controls()
+
+    def _build_extraction_config_from_ui(self) -> StripeExtractionConfig:
+        return StripeExtractionConfig(
+            threshold_scale=float(self.calc_threshold_scale_spin.value()),
+            intensity_percentile=float(self.calc_percentile_spin.value()),
+            min_component_area=int(self.calc_min_area_spin.value()),
+            bottom_ignore_frac=float(self.calc_bottom_ignore_spin.value()),
+            jump_threshold_px=float(self.calc_jump_threshold_spin.value()),
+        )
+
+    def _apply_extraction_config_to_ui(self, cfg: StripeExtractionConfig) -> None:
+        self.calc_threshold_scale_spin.setValue(float(cfg.threshold_scale))
+        self.calc_percentile_spin.setValue(float(cfg.intensity_percentile))
+        self.calc_min_area_spin.setValue(int(cfg.min_component_area))
+        self.calc_bottom_ignore_spin.setValue(float(cfg.bottom_ignore_frac))
+        self.calc_jump_threshold_spin.setValue(float(cfg.jump_threshold_px))
+
+    def _preview_stripe_extraction(self) -> None:
+        if self.calc_scan_json_path is None or self.calc_scan_data is None:
+            self.statusBar().showMessage("Load scan dataset first.", 3500)
+            return
+        frame_list = self.calc_scan_data.get("frame_list") or []
+        if not frame_list:
+            self.statusBar().showMessage("No frames found in scan.json.", 3500)
+            return
+        index = int(np.clip(self.calc_preview_frame_index_spin.value(), 0, len(frame_list) - 1))
+        entry = frame_list[index]
+        on_path, off_path = resolve_frame_paths(self.calc_scan_json_path, entry)
+        if on_path is None or not on_path.exists():
+            self.statusBar().showMessage("Selected frame image is missing.", 4000)
+            return
+        on_img = cv2.imread(str(on_path), cv2.IMREAD_COLOR)
+        off_img = cv2.imread(str(off_path), cv2.IMREAD_COLOR) if off_path is not None and off_path.exists() else None
+        if on_img is None:
+            self.statusBar().showMessage("Failed to decode selected frame image.", 4000)
+            return
+        points, debug, metrics = extract_stripe_points(on_img, self._build_extraction_config_from_ui(), off_img)
+        overlay = debug.get("overlay", on_img)
+        self.calc_preview_label.setPixmap(QPixmap.fromImage(frame_to_qimage(overlay)).scaled(
+            self.calc_preview_label.size(),
+            Qt.AspectRatioMode.KeepAspectRatio,
+            Qt.TransformationMode.SmoothTransformation,
+        ))
+        self.calc_preview_metrics.setPlainText(json.dumps(metrics, indent=2))
+        self._append_calc_log(
+            f"Preview frame {index}: points={len(points)}, success={bool(metrics.get('success', False))}, mode={metrics.get('mode')}"
+        )
+
+    def _save_extraction_config_to_scan(self) -> None:
+        if self.calc_scan_json_path is None or self.calc_scan_data is None:
+            self.statusBar().showMessage("Load scan dataset first.", 3500)
+            return
+        self.calc_scan_data["extraction_config"] = self._build_extraction_config_from_ui().to_dict()
+        self.calc_scan_json_path.write_text(json.dumps(self.calc_scan_data, indent=2), encoding="utf-8")
+        self.statusBar().showMessage("Saved extraction config into scan.json.", 2500)
+        self._append_calc_log("Saved extraction config to scan.json")
+
+    def _compute_point_cloud_from_loaded_scan(self) -> None:
+        if self.scan_mode != "idle":
+            self.statusBar().showMessage("Wait for current scan/calc job to finish.", 3500)
+            return
+        if self.calc_scan_json_path is None or self.calc_scan_data is None:
+            self.statusBar().showMessage("Load scan dataset first.", 3500)
+            return
+        if self.calc_calibration_path is not None:
+            latest_payload, latest_err = self._load_calibration_payload_file(self.calc_calibration_path)
+            if latest_payload is None:
+                self.statusBar().showMessage(f"Calibration reload failed: {latest_err}", 4500)
+                return
+            self.calc_calibration_payload = latest_payload
+        if self.calc_calibration_payload is None:
+            self.statusBar().showMessage("Load full calibration first.", 3500)
+            return
+
+        valid, reason, _ = self._validate_loaded_full_bundle(self.calc_calibration_payload)
+        if not valid:
+            self.statusBar().showMessage(f"Calibration invalid: {reason}", 4500)
+            return
+
+        extraction_cfg = self._build_extraction_config_from_ui()
+        self.calc_scan_data["extraction_config"] = extraction_cfg.to_dict()
+        self.calc_scan_json_path.write_text(json.dumps(self.calc_scan_data, indent=2), encoding="utf-8")
+
+        options = PointCloudOptions(
+            extraction_config=extraction_cfg,
+            export_xyz=self.calc_export_xyz_checkbox.isChecked(),
+            save_stripe_debug=self.calc_save_debug_checkbox.isChecked(),
+            voxel_size_mm=float(self.calc_voxel_mm_spin.value()),
+            delete_raw_images_after_export=self.calc_delete_raw_checkbox.isChecked(),
+            flip_rotation_direction=self.calc_flip_rotation_checkbox.isChecked(),
+        )
+
+        def _job(*, cancel_token=None, progress_cb=None, message_cb=None):  # noqa: ARG001
+            result = generate_point_cloud(
+                scan_json_path=self.calc_scan_json_path or Path("."),
+                calibration_payload=self.calc_calibration_payload or {},
+                options=options,
+                progress=lambda done, total, message: (
+                    progress_cb({"done": int(done), "total": int(total), "message": str(message)}) if progress_cb else None
+                ),
+            )
+            return {
+                "success": result.success,
+                "message": result.message,
+                "outputs_dir": str(result.outputs_dir) if result.outputs_dir else "",
+                "report": result.report or {},
+            }
+
+        self.scan_mode = "pointcloud"
+        self.calc_compute_status.setText("Status: running point cloud computation...")
+        self.calc_progress_label.setText("Progress: 0%")
+        self._append_calc_log("Point cloud compute started.")
+        self._refresh_controls()
+        self._update_header()
+
+        def _on_progress(payload: Any) -> None:
+            if not isinstance(payload, dict):
+                return
+            done = int(payload.get("done", 0))
+            total = int(payload.get("total", 0))
+            message = str(payload.get("message", ""))
+            pct = int(round((done / max(1, total)) * 100.0))
+            self.calc_progress_label.setText(f"Progress: {pct}%")
+            self.calc_compute_status.setText(f"Status: processing frame {done}/{max(1, total)}")
+            if message:
+                self._append_calc_log(message)
+
+        def _on_result(result: Any) -> None:
+            if not isinstance(result, dict):
+                result = {"success": False, "message": "Invalid point cloud worker result."}
+            self.scan_mode = "idle"
+            self.calc_compute_status.setText(
+                "Status: complete" if result.get("success") else "Status: failed"
+            )
+            self.statusBar().showMessage(str(result.get("message", "")), 6000)
+            outputs_dir = str(result.get("outputs_dir", "") or "")
+            report = result.get("report") if isinstance(result.get("report"), dict) else {}
+            if result.get("success") and outputs_dir:
+                self._append_calc_log(f"Point cloud outputs: {outputs_dir}")
+                if isinstance(report, dict):
+                    filt = report.get("filtering") if isinstance(report.get("filtering"), dict) else {}
+                    axis_clip = filt.get("axis_radius_clip") if isinstance(filt.get("axis_radius_clip"), dict) else {}
+                    if axis_clip:
+                        self._append_calc_log(
+                            "Axis cylinder filter: "
+                            f"diameter={float(axis_clip.get('diameter_mm', 0.0)):.1f}mm, "
+                            f"removed={int(axis_clip.get('removed', 0))}, "
+                            f"kept={int(axis_clip.get('after', 0))}"
+                        )
+                    turn = filt.get("turntable_plane_filter") if isinstance(filt.get("turntable_plane_filter"), dict) else {}
+                    if turn:
+                        self._append_calc_log(
+                            "Turntable recognition: "
+                            f"status={turn.get('status', '-')}, "
+                            f"z_axis={float(turn.get('turntable_axis_level_mm', 0.0)):.2f}mm, "
+                            f"kept_side={turn.get('kept_side', '-')}, "
+                            f"removed={int(turn.get('removed_points', 0))}"
+                        )
+                    bg = filt.get("background_density_filter") if isinstance(filt.get("background_density_filter"), dict) else {}
+                    if bg:
+                        self._append_calc_log(
+                            "Background density filter: "
+                            f"status={bg.get('status', '-')}, "
+                            f"removed={int(bg.get('removed_points', 0))}, "
+                            f"kept={int(bg.get('kept_points', 0))}"
+                        )
+                self.calc_compute_status.setText(f"Status: done ({outputs_dir})")
+            else:
+                self._append_calc_log("Point cloud generation failed")
+                self.calc_compute_status.setText("Status: point cloud generation failed")
+            self._refresh_controls()
+            self._update_header()
+
+        def _on_error(message: str, traceback_text: str) -> None:  # noqa: ARG001
+            _on_result({"success": False, "message": f"Point cloud worker failed: {message}"})
+
+        handle = self.task_manager.submit_io(
+            key="pointcloud_task",
+            fn=_job,
+            lock_names=("file",),
+            on_progress=_on_progress,
+            on_result=_on_result,
+            on_error=_on_error,
+            on_cancelled=lambda: _on_result({"success": False, "message": "Point cloud computation cancelled."}),
+            on_finished=self._refresh_controls,
+        )
+        if handle is None:
+            self.scan_mode = "idle"
+            self.statusBar().showMessage("Point cloud task is already running.", 3000)
+            self._refresh_controls()
+            self._update_header()
+
+    def _update_calc_controls(self) -> None:
+        loaded_scan = self.calc_scan_json_path is not None and self.calc_scan_data is not None
+        has_cal = False
+        if isinstance(self.calc_calibration_payload, dict):
+            has_cal, _, _ = self._validate_loaded_full_bundle(self.calc_calibration_payload)
+        busy = self.scan_mode in {"preflight", "scan", "pointcloud"}
+        self.calc_preview_button.setEnabled(loaded_scan and not busy)
+        self.calc_apply_config_button.setEnabled(loaded_scan and not busy)
+        self.calc_compute_button.setEnabled(loaded_scan and has_cal and not busy)
+
+    def _connect_camera(self) -> None:
+        source = self.source_combo.currentText()
+        value = self.ip_url_input.text() if source == "IP Camera URL" else ""
+        if self.task_manager.is_running("camera_connect"):
+            return
+
+        def _job(*, cancel_token=None, progress_cb=None, message_cb=None):  # noqa: ARG001
+            with self.camera_access_lock:
+                return self.camera.connect(source, value)
+
+        def _done(res: Any) -> None:
+            if not getattr(res, "success", False):
+                self.statusBar().showMessage(f"Connect failed: {getattr(res, 'message', res)}", 5000)
+                self._refresh_controls()
+                return
+            self._set_preview_active(True)
+            self._save_prefs()
+            self.statusBar().showMessage(str(getattr(res, "message", "Camera connected.")), 2200)
+            if self.camera.uses_http_api:
+                self._refresh_remote_status()
+            self._refresh_controls()
+            self._update_header()
+
+        self.task_manager.submit_io(
+            key="camera_connect",
+            fn=_job,
+            lock_names=("camera",),
+            on_result=_done,
+            on_error=lambda message, tb: self.statusBar().showMessage(f"Connect failed: {message}", 5000),
+            on_finished=self._refresh_controls,
+        )
+
+    def _disconnect_camera(self) -> None:
+        if self.task_manager.is_running("camera_disconnect"):
+            return
+        self._set_preview_active(False)
+
+        def _job(*, cancel_token=None, progress_cb=None, message_cb=None):  # noqa: ARG001
+            with self.camera_access_lock:
+                self.camera.disconnect()
+            return True
+
+        def _done(_: Any) -> None:
+            self.last_frame = None
+            self._clear_preview()
+            self.statusBar().showMessage("Camera disconnected.", 2000)
+            self._refresh_controls()
+            self._update_header()
+
+        self.task_manager.submit_io(
+            key="camera_disconnect",
+            fn=_job,
+            lock_names=("camera",),
+            on_result=_done,
+            on_error=lambda message, tb: self.statusBar().showMessage(f"Disconnect failed: {message}", 4000),
+            on_finished=self._refresh_controls,
+        )
+
+    def _on_image_format_changed(self, value: str) -> None:
+        self._save_prefs()
+
+    def _capture_frame(self) -> None:
+        if not self.camera.is_connected:
+            self.statusBar().showMessage("Connect camera first.", 3000)
+            return
+        if self.task_manager.is_running("manual_capture"):
+            self.statusBar().showMessage("Capture already in progress.", 2000)
+            return
+
+        fmt = self.image_format_combo.currentText().lower().strip() or "png"
+        suggested_dir = datasets_root()
+        suggested_name = f"capture_{time.strftime('%Y%m%d_%H%M%S')}.{fmt}"
+        picked, _ = QFileDialog.getSaveFileName(
+            self,
+            "Save captured frame",
+            str(suggested_dir / suggested_name),
+            f"Image (*.{fmt})",
+        )
+        if not picked:
+            return
+        target_path = Path(picked)
+
+        def _job(*, cancel_token=None, progress_cb=None, message_cb=None):  # noqa: ARG001
+            ok, frame, msg = self._capture_frame_raw_retry(retries=3, backoff_sec=0.2)
+            if not ok or frame is None:
+                return {"success": False, "message": msg}
+            oriented = self._oriented(frame)
+            with self.task_manager.get_lock("file"):
+                ok_write = cv2.imwrite(str(target_path), oriented)
+            if not ok_write:
+                return {"success": False, "message": f"Failed to save: {target_path}"}
+            return {"success": True, "message": f"Saved: {target_path.name}", "filename": target_path.name}
+
+        def _done(payload: Any) -> None:
+            if not isinstance(payload, dict) or not payload.get("success", False):
+                self.statusBar().showMessage(str((payload or {}).get("message", "Capture failed.")), 4500)
+                return
+            self.manual_capture_count += 1
+            self.captured_count_label.setText(f"Captured: {self.manual_capture_count}")
+            self.statusBar().showMessage(str(payload.get("message", "Frame captured.")), 1800)
+            if self.camera.uses_http_api:
+                self._refresh_remote_status()
+
+        self.task_manager.submit_io(
+            key="manual_capture",
+            fn=_job,
+            lock_names=("camera", "file"),
+            on_result=_done,
+            on_error=lambda message, tb: self.statusBar().showMessage(f"Capture failed: {message}", 4500),
+            on_finished=self._refresh_controls,
+        )
+
+    def _capture_frame_raw(self) -> tuple[bool, Optional[Any], str]:
+        with self.camera_access_lock:
+            if self.camera.uses_http_api:
+                remote = self.camera.capture_remote_frame()
+                if not remote.success or remote.frame is None:
+                    return False, None, remote.message
+                self.last_frame = remote.frame.copy()
+                return True, remote.frame, remote.message
+            if self.last_frame is not None:
+                return True, self.last_frame.copy(), "frame from preview"
+            ok, frame = self.camera.read_frame()
+            if not ok or frame is None:
+                return False, None, "No local frame available."
+            self.last_frame = frame.copy()
+            return True, frame, "local frame"
+
+    def _capture_frame_raw_retry(self, retries: int = 3, backoff_sec: float = 0.25) -> tuple[bool, Optional[Any], str]:
+        last_message = "Unknown capture error."
+        for attempt in range(1, max(1, retries) + 1):
+            ok, frame, msg = self._capture_frame_raw()
+            if ok and frame is not None:
+                return True, frame, msg
+            last_message = msg
+            if attempt < retries:
+                time.sleep(backoff_sec * attempt)
+        return False, None, f"{last_message} (retried {retries}x)"
+
+    def _refresh_remote_status(self) -> None:
+        if not self.camera.uses_http_api:
+            self.server_status_label.setText("Unavailable")
+            return
+        if self.task_manager.is_running("remote_status"):
+            return
+
+        def _job(*, cancel_token=None, progress_cb=None, message_cb=None):  # noqa: ARG001
+            with self.camera_access_lock:
+                return self.camera.get_remote_status()
+
+        def _done(payload: Any) -> None:
+            ok, status, msg = payload
+            if not ok and status is None:
+                self.server_status_label.setText("Unavailable")
+                self.statusBar().showMessage(msg, 4000)
+                return
+            if status is not None:
+                self.remote_status = status
+                self.server_status_label.setText(
+                    f"ready={bool(status.get('ready'))} camera={bool(status.get('cameraInitialized'))} "
+                    f"preview={bool(status.get('previewActive'))}"
+                )
+                exposure = status.get("exposure") or {}
+                focus = status.get("focus") or {}
+                wb = status.get("whiteBalance") or {}
+                self._suppress_remote = True
+                self.remote_exposure_offset_spin.setValue(float(exposure.get("offset", 0.0) or 0.0))
+                self.focus_lock_checkbox.setChecked(bool(focus.get("locked")))
+                self.remote_exposure_lock_checkbox.setChecked(bool(exposure.get("locked")))
+                self.remote_wb_lock_checkbox.setChecked(bool(wb.get("locked")))
+                zoom = status.get("zoom") or {}
+                self.remote_zoom_slider.setValue(int(round(float(zoom.get("current", 1.0) or 1.0) * 100.0)))
+                capture = status.get("capture") or {}
+                self.remote_capture_quality_spin.setValue(
+                    int(capture.get("quality", self.remote_capture_quality_spin.value()) or 95)
+                )
+                self._suppress_remote = False
+                if self.preview_window is not None:
+                    self.preview_window.update_status(status)
+            self.statusBar().showMessage(msg, 1800)
+
+        self.task_manager.submit_io(
+            key="remote_status",
+            fn=_job,
+            lock_names=("camera",),
+            on_result=_done,
+            on_error=lambda message, tb: self.statusBar().showMessage(f"Status fetch failed: {message}", 3000),
+        )
+
+    def _remote_cmd(self, fn: Callable[[], Any]) -> None:
+        if self._suppress_remote:
+            return
+        if not self.camera.uses_http_api:
+            self.statusBar().showMessage("Remote controls need HTTP camera mode.", 3000)
+            return
+        if self.task_manager.is_running("remote_cmd"):
+            return
+
+        def _job(*, cancel_token=None, progress_cb=None, message_cb=None):  # noqa: ARG001
+            with self.camera_access_lock:
+                return fn()
+
+        def _done(res: Any) -> None:
+            message = getattr(res, "message", str(res))
+            self.statusBar().showMessage(message, 2400)
+            self._refresh_remote_status()
+
+        self.task_manager.submit_io(
+            key="remote_cmd",
+            fn=_job,
+            lock_names=("camera",),
+            on_result=_done,
+            on_error=lambda message, tb: self.statusBar().showMessage(f"Remote command failed: {message}", 3000),
+        )
+
+    def _compute_sharpness(self, frame: np.ndarray) -> float:
+        oriented = self._oriented(frame)
+        gray = cv2.cvtColor(oriented, cv2.COLOR_BGR2GRAY)
+        h, w = gray.shape[:2]
+        x0 = int(w * 0.25)
+        x1 = int(w * 0.75)
+        y0 = int(h * 0.25)
+        y1 = int(h * 0.75)
+        roi = gray[y0:y1, x0:x1]
+        if roi.size == 0:
+            return 0.0
+        return float(cv2.Laplacian(roi, cv2.CV_64F).var())
+
+    def _run_focus_stability_test(self, done_cb: Optional[Callable[[dict[str, Any]], None]] = None) -> None:
+        if not self.camera.uses_http_api:
+            if done_cb:
+                done_cb({"passed": False, "detail": "HTTP camera not connected"})
+            return
+        if self.task_manager.is_running("focus_stability_test"):
+            return
+
+        def _job(*, cancel_token=None, progress_cb=None, message_cb=None):  # noqa: ARG001
+            samples: list[float] = []
+            locked_ok = True
+            mode = "distance"
+            for _ in range(20):
+                if cancel_token is not None and getattr(cancel_token, "is_cancelled", False):
+                    break
+                with self.camera_access_lock:
+                    ok, status, _ = self.camera.get_remote_status()
+                if not ok or status is None:
+                    time.sleep(0.5)
+                    continue
+                focus = status.get("focus") or {}
+                if not bool(focus.get("locked", False)):
+                    locked_ok = False
+                value = focus.get("focusDistance")
+                if value is None:
+                    value = focus.get("lensPosition")
+                if value is None:
+                    mode = "sharpness"
+                    with self.camera_access_lock:
+                        ok_frame, frame = self.camera.read_frame()
+                    if ok_frame and frame is not None:
+                        samples.append(self._compute_sharpness(frame))
+                else:
+                    samples.append(float(value))
+                time.sleep(0.5)
+            if not samples:
+                return {"passed": False, "detail": "no samples"}
+            rng = float(max(samples) - min(samples))
+            std = float(np.std(samples))
+            if mode == "distance":
+                tol = 0.02
+            else:
+                mean = float(np.mean(samples))
+                tol = max(5.0, mean * 0.1)
+            passed = locked_ok and rng <= tol
+            detail = f"{mode} range={rng:.4f} std={std:.4f} locked={locked_ok}"
+            return {"passed": passed, "detail": detail, "range": rng, "std": std, "mode": mode, "locked_ok": locked_ok}
+
+        def _done(result: Any) -> None:
+            payload = result if isinstance(result, dict) else {"passed": False, "detail": "invalid result"}
+            if done_cb:
+                done_cb(payload)
+            self.statusBar().showMessage(
+                f"Focus stability: {'PASS' if payload.get('passed') else 'FAIL'} ({payload.get('detail', '')})",
+                6000,
+            )
+
+        self.task_manager.submit_io(
+            key="focus_stability_test",
+            fn=_job,
+            lock_names=("camera",),
+            on_result=_done,
+            on_error=lambda message, tb: self.statusBar().showMessage(f"Focus test failed: {message}", 4000),
+        )
+
+    def _apply_remote_zoom(self) -> None:
+        if self._suppress_remote:
+            return
+        self._apply_remote_zoom_value(self.remote_zoom_slider.value() / 100.0)
+
+    def _apply_remote_zoom_value(self, value: float) -> None:
+        self._remote_cmd(lambda: self.camera.remote_set_zoom(value))
+
+    def _camera_required_samples(self) -> int:
+        return max(1, int(self.calibration_required_samples_spin.value()))
+
+    def _laser_required_samples(self) -> int:
+        return max(1, int(self.laser_calib_required_samples_spin.value()))
+
+    def _axis_required_samples(self) -> int:
+        return max(8, int(self.axis_calib_required_samples_spin.value()))
+
+    def _laser_mode_label(self) -> str:
+        if self.laser_calib_use_l1_checkbox.isChecked() and self.laser_calib_use_l2_checkbox.isChecked():
+            return "both"
+        if self.laser_calib_use_l2_checkbox.isChecked():
+            return "laser2"
+        return "laser1"
+
+    def _update_scan_step_mode_controls(self) -> None:
+        use_steps = self.scan_step_mode_combo.currentText() == "Steps per frame"
+        self.scan_step_per_capture_spin.setEnabled(use_steps)
+        self.scan_frames_per_rev_spin.setEnabled(not use_steps)
+        self._refresh_scan_setup_info()
+
+    def _set_scan_target_images_per_rev(self, target: int) -> None:
+        self.scan_step_mode_combo.setCurrentText("Frames per revolution")
+        self.scan_frames_per_rev_spin.setValue(max(4, int(target)))
+        self._refresh_scan_setup_info()
+
+    def _refresh_scan_setup_info(self) -> None:
+        microstep = max(1, int(self.scan_microstep_combo.currentText()))
+        steps_per_rev = max(1, int(self.scan_motor_steps_rev_spin.value()))
+        full_rev_steps = steps_per_rev * microstep
+        max_images_per_rev = full_rev_steps
+        self.scan_frames_per_rev_spin.setMaximum(max_images_per_rev)
+        requested = max(1, int(self.scan_frames_per_rev_spin.value()))
+        if requested > max_images_per_rev:
+            self.scan_frames_per_rev_spin.setValue(max_images_per_rev)
+            requested = max_images_per_rev
+
+        resolved_steps = self._resolve_steps_per_capture(microstep, steps_per_rev)
+        actual_images_per_rev = max(1, int(round(full_rev_steps / float(max(1, resolved_steps)))))
+        deg_per_step = 360.0 / float(full_rev_steps)
+        deg_per_image = float(resolved_steps) * deg_per_step
+        self.scan_step_info_label.setText(
+            f"Scan geometry: {resolved_steps} microsteps/image, {deg_per_image:.4f} deg/image, "
+            f"~{actual_images_per_rev} images/rev."
+        )
+        self.scan_step_limit_label.setText(
+            f"Driver limit at current microstep: max {max_images_per_rev} images/rev "
+            "(1 microstep per image). 400 and 800 are supported on this setup."
+        )
+
+    def _queue_scan_step_test(self) -> None:
+        if self.scan_mode != "idle":
+            self.statusBar().showMessage("Cannot run step test while scan/preflight is active.", 4000)
+            return
+        if not self.esp.is_connected:
+            self.statusBar().showMessage("Connect ESP first.", 3500)
+            return
+
+        microstep = int(self.scan_microstep_combo.currentText())
+        steps_per_rev = int(self.scan_motor_steps_rev_spin.value())
+        steps = self._resolve_steps_per_capture(microstep, steps_per_rev)
+        pulse = int(self.scan_pulse_us_spin.value())
+        settle = int(self.scan_settle_ms_spin.value())
+        direction = 1 if self.scan_direction_combo.currentIndex() == 0 else 0
+
+        def _job() -> EspResult:
+            a = self.esp.set_microstep(microstep)
+            if not a.success:
+                return a
+            b = self.esp.set_dir(direction)
+            if not b.success:
+                return b
+            return self.esp.step(steps, pulse, settle)
+
+        self._append_scan_log(
+            f"Scan setup test: microstep={microstep}, step/image={steps}, pulse={pulse}us, settle={settle}ms"
+        )
+        self._queue_esp("Scan step test", _job)
+
+    @staticmethod
+    def _file_sha256(path: Path) -> str:
+        hasher = hashlib.sha256()
+        with path.open("rb") as handle:
+            while True:
+                chunk = handle.read(1024 * 1024)
+                if not chunk:
+                    break
+                hasher.update(chunk)
+        return hasher.hexdigest()
+
+    def _set_laser_calibration_lasers(self, state: bool) -> None:
+        if not self.esp.is_connected:
+            self.laser_calib_active_mask = 0
+            return
+        if state:
+            mask = (1 if self.laser_calib_use_l1_checkbox.isChecked() else 0) | (
+                2 if self.laser_calib_use_l2_checkbox.isChecked() else 0
+            )
+            self.laser_calib_active_mask = mask
+            if mask:
+                self.esp.lasers(mask, True)
+        else:
+            if self.laser_calib_active_mask:
+                self.esp.lasers(self.laser_calib_active_mask, False)
+            self.laser_calib_active_mask = 0
+
+    def _update_calibration_workflow_controls(self) -> None:
+        connected = self.camera.is_connected
+        scan_running = self.scan_mode in {"preflight", "scan"}
+        pending = self._has_pending_calibration_jobs()
+        lock_ready = self._calibration_lock_ready or not self.camera.uses_http_api
+        first_valid_done = self.calibration.camera_valid_count > 0
+
+        state = self.calibration.state
+        self.calibration_camera_count_label.setText(
+            f"Camera captures: {self.calibration.camera_valid_count} / {self._camera_required_samples()}"
+        )
+        self.calibration_laser_count_label.setText(
+            f"Laser captures: {self.calibration.laser_valid_count} / {self._laser_required_samples()}"
+        )
+        self.calibration_axis_count_label.setText(
+            f"Axis captures: {self.calibration.axis_valid_count} / {self._axis_required_samples()}"
+        )
+
+        self.calibration_start_session_button.setEnabled(
+            connected and not scan_running and not pending and state in {CalibrationState.IDLE, CalibrationState.SAVED}
+        )
+        self.calibration_abort_button.setEnabled(
+            connected
+            and not scan_running
+            and state
+            in {
+                CalibrationState.CAPTURE_CAMERA,
+                CalibrationState.RUN_CAMERA_CAL,
+                CalibrationState.CAPTURE_LASER,
+                CalibrationState.RUN_LASER_CAL,
+                CalibrationState.CAPTURE_AXIS,
+                CalibrationState.RUN_AXIS_CAL,
+            }
+        )
+        allow_manual_lock = state in {
+            CalibrationState.CAPTURE_CAMERA,
+            CalibrationState.CAPTURE_LASER,
+            CalibrationState.CAPTURE_AXIS,
+            CalibrationState.RUN_CAMERA_CAL,
+            CalibrationState.RUN_LASER_CAL,
+            CalibrationState.RUN_AXIS_CAL,
+        }
+        if state == CalibrationState.CAPTURE_CAMERA and not first_valid_done:
+            allow_manual_lock = False
+        self.calibration_lock_button.setEnabled(
+            connected and not scan_running and not pending and not self._calibration_locking and allow_manual_lock
+        )
+
+        # Camera phase
+        self.calibration_capture_button.setEnabled(
+            connected
+            and not scan_running
+            and not pending
+            and not self._calibration_locking
+            and state == CalibrationState.CAPTURE_CAMERA
+        )
+        self.calibration_run_camera_button.setEnabled(
+            connected and not scan_running and not pending and state == CalibrationState.RUN_CAMERA_CAL
+        )
+
+        # Laser phase
+        self.laser_calib_capture_button.setEnabled(
+            connected
+            and not scan_running
+            and not pending
+            and not self._calibration_locking
+            and state == CalibrationState.CAPTURE_LASER
+        )
+        self.laser_calib_abort_button.setEnabled(connected and not scan_running and state == CalibrationState.CAPTURE_LASER)
+        self.calibration_run_laser_button.setEnabled(
+            connected and not scan_running and not pending and state == CalibrationState.RUN_LASER_CAL
+        )
+
+        # Axis phase
+        self.axis_calib_capture_button.setEnabled(
+            connected
+            and not scan_running
+            and not pending
+            and not self._calibration_locking
+            and state == CalibrationState.CAPTURE_AXIS
+        )
+        self.axis_calib_abort_button.setEnabled(connected and not scan_running and state == CalibrationState.CAPTURE_AXIS)
+        self.calibration_run_axis_button.setEnabled(
+            connected and not scan_running and not pending and state == CalibrationState.RUN_AXIS_CAL
+        )
+
+        self.calibration_validate_button.setEnabled(
+            connected and not scan_running and not pending and state in {CalibrationState.READY_TO_SAVE, CalibrationState.SAVED}
+        )
+        self.calibration_save_button.setEnabled(
+            connected and not scan_running and not pending and state in {CalibrationState.READY_TO_SAVE, CalibrationState.SAVED}
+        )
+
+        setup_enabled = connected and not scan_running and not pending and state in {CalibrationState.IDLE, CalibrationState.SAVED}
+        self.calibration_required_samples_spin.setEnabled(setup_enabled)
+        self.laser_calib_required_samples_spin.setEnabled(setup_enabled)
+        self.axis_calib_required_samples_spin.setEnabled(setup_enabled)
+        self.laser_calib_use_l1_checkbox.setEnabled(setup_enabled or state == CalibrationState.CAPTURE_LASER)
+        self.laser_calib_use_l2_checkbox.setEnabled(setup_enabled or state == CalibrationState.CAPTURE_LASER)
+        self.calibration_output_name_input.setEnabled(state in {CalibrationState.READY_TO_SAVE, CalibrationState.SAVED})
+        self.calibration_delete_images_checkbox.setEnabled(False)
+        self.calibration_load_raw_button.setEnabled(not scan_running and not pending)
+        self.calibration_recompute_button.setEnabled(
+            self.calibration_raw_session_dir is not None and not scan_running and not pending
+        )
+
+        instructions = ""
+        if state == CalibrationState.IDLE:
+            stage_text = "CAPTURE_CAMERA"
+            instructions = "Press Start Calibration to create a new calibration dataset."
+        elif state == CalibrationState.CAPTURE_CAMERA:
+            stage_text = "CAPTURE_CAMERA"
+            instructions = "Capture checkerboard frames until target valid count is reached."
+        elif state == CalibrationState.RUN_CAMERA_CAL:
+            stage_text = "RUN_CAMERA_CAL"
+            instructions = "Run camera intrinsics calibration now."
+        elif state == CalibrationState.CAPTURE_LASER:
+            stage_text = "CAPTURE_LASER"
+            instructions = "Keep laser ON and capture frames with checkerboard + laser stripe."
+        elif state == CalibrationState.RUN_LASER_CAL:
+            stage_text = "RUN_LASER_CAL"
+            instructions = "Run laser plane fit from captured laser calibration frames."
+        elif state == CalibrationState.CAPTURE_AXIS:
+            stage_text = "CAPTURE_AXIS"
+            instructions = (
+                "Fix checkerboard on turntable and rotate ONLY the turntable between shots.\n"
+                "Capture axis frames across varied manual rotations."
+            )
+        elif state == CalibrationState.RUN_AXIS_CAL:
+            stage_text = "RUN_AXIS_CAL"
+            instructions = "Run axis fit (best-fit plane + circle of board origin trajectory)."
+        elif state == CalibrationState.READY_TO_SAVE:
+            stage_text = "READY_TO_SAVE"
+            instructions = "Enter calibration name and save full calibration bundle."
+        else:
+            stage_text = "SAVED"
+            instructions = "Calibration saved. Start a new session to recalibrate."
+        self.calibration_stage_label.setText(f"State: {stage_text}")
+        self.calibration_instructions_label.setText(instructions)
+
+    def _start_calibration_session(self) -> None:
+        if not self.camera.is_connected:
+            self.statusBar().showMessage("Connect camera first.", 3500)
+            return
+
+        name, ok = QInputDialog.getText(
+            self,
+            "Calibration Session Name",
+            "Enter calibration folder name:",
+        )
+        if not ok:
+            return
+        valid, err, safe = validate_new_folder_name(calibration_root(), name, "calibration")
+        if not valid:
+            QMessageBox.warning(self, "Name already exists", err)
+            return
+        session_dir = calibration_root() / safe
+        session_dir.mkdir(parents=True, exist_ok=False)
+        self.calibration_session_dir = session_dir
+        if not self.calibration_output_name_input.text().strip():
+            self.calibration_output_name_input.setText(safe)
+
+        identity = self._camera_identity()
+        self.calibration.start_session(
+            session_dir=session_dir,
+            calibration_session_name=safe,
+            camera_identity=identity,
+            capture_mode="flutter_http" if self.camera.uses_http_api else "opencv_stream",
+            rotate_90_ccw=self.rotate_capture_checkbox.isChecked(),
+            inner_cols=self.calibration_inner_cols_spin.value(),
+            inner_rows=self.calibration_inner_rows_spin.value(),
+            square_size_mm=float(self.calibration_square_mm_spin.value()),
+            camera_target=self._camera_required_samples(),
+            laser_target=self._laser_required_samples(),
+            axis_target=self._axis_required_samples(),
+            laser_mode=self._laser_mode_label(),
+        )
+        preset_snapshot: Optional[dict[str, Any]] = None
+        if self.camera.uses_http_api:
+            self.task_manager.submit_io(
+                key="calibration_preset",
+                fn=self._prepare_calibration_camera_preset,
+                lock_names=("camera",),
+                on_result=lambda snapshot: self._finish_calibration_preset(snapshot),
+                on_error=lambda message, tb: self.statusBar().showMessage(
+                    f"Calibration preset fetch failed: {message}",
+                    4000,
+                ),
+            )
+        else:
+            preset_snapshot = self._prepare_calibration_camera_preset()
+            self.calibration.set_camera_preset(preset_snapshot)
+        self.current_camera_part = None
+        self.current_laser_part = None
+        self.laser_calib_active_mask = 0
+        self.calibration_lock_state = None
+        self._calibration_lock_ready = False
+        self.calibration_lock_status_label.setText("Camera lock: waiting for first valid frame")
+        self.calibration_raw_session_dir = None
+        self.calibration_raw_info_label.setText("Raw images: -")
+        self.calibration_recompute_button.setEnabled(False)
+        if preset_snapshot is None:
+            self.statusBar().showMessage("Calibration session started.", 2200)
+        else:
+            self.statusBar().showMessage("Calibration session started (camera preset locked and stored).", 2800)
+        self._update_calib_views()
+        self._update_calibration_labels()
+        self._update_calibration_workflow_controls()
+        self._refresh_controls()
+        # Lock camera after the first valid capture (per user requirement).
+
+    def _finish_calibration_preset(self, preset_snapshot: Any) -> None:
+        snapshot = preset_snapshot if isinstance(preset_snapshot, dict) else None
+        self.calibration.set_camera_preset(snapshot)
+        if snapshot is None:
+            self.statusBar().showMessage("Calibration preset lock not available on remote camera.", 3200)
+        else:
+            self.statusBar().showMessage("Calibration camera preset locked and stored.", 2800)
+
+    def _delete_session_dir_async(self, path: Optional[Path], *, key: str, done_message: str) -> None:
+        if path is None or not path.exists():
+            return
+
+        def _job(*, cancel_token=None, progress_cb=None, message_cb=None):  # noqa: ARG001
+            shutil.rmtree(path, ignore_errors=True)
+            return True
+
+        def _done(_: Any) -> None:
+            self.statusBar().showMessage(done_message, 3500)
+
+        self.task_manager.submit_io(
+            key=key,
+            fn=_job,
+            lock_names=("file",),
+            on_result=_done,
+            on_error=lambda message, tb: self.statusBar().showMessage(f"Delete failed: {message}", 4000),
+        )
+
+    def _confirm_abort_calibration(self) -> bool:
+        if self.calibration.state == CalibrationState.IDLE:
+            return False
+        reply = QMessageBox.warning(
+            self,
+            "Abort Calibration",
+            "Abort will delete current session folder and all captured data. Continue?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if reply != QMessageBox.StandardButton.Yes:
+            return False
+        self.task_manager.cancel("calibration_task")
+        self.auto_capture_timer.stop()
+        self._set_laser_calibration_lasers(False)
+        self.calibration.abort_capture()
+        self._delete_session_dir_async(
+            self.calibration_session_dir,
+            key="delete_calibration_session",
+            done_message="Calibration session deleted.",
+        )
+        self.calibration_session_dir = None
+        return True
+
+    def _abort_calibration_phase(self) -> None:
+        if not self._confirm_abort_calibration():
+            return
+        self.statusBar().showMessage("Calibration aborted.", 3200)
+        self._update_calibration_workflow_controls()
+        self._refresh_controls()
+
+    def _auto_capture_tick(self) -> None:
+        # Auto-capture workflow intentionally disabled; calibration is manual step-wise.
+        self.auto_capture_timer.stop()
+
+    def _capture_calibration_frame_with_delay(self) -> None:
+        if self.calibration.state != CalibrationState.CAPTURE_CAMERA:
+            self.statusBar().showMessage("Start calibration session first.", 3500)
+            return
+        delay_ms = max(0, self.calibration_settle_delay_spin.value())
+        QTimer.singleShot(delay_ms, self._capture_calibration_frame_now)
+
+    def _capture_calibration_frame_now(self) -> None:
+        self._start_calibration_task(
+            "capture_camera",
+            self._capture_and_validate_camera_frame,
+            lock_names=("camera", "file"),
+        )
+        self.statusBar().showMessage("Calibration frame queued.", 1200)
+        self._refresh_controls()
+
+    def _capture_and_validate_camera_frame(self):
+        ok, frame, msg = self._capture_frame_raw_retry(retries=3, backoff_sec=0.2)
+        if not ok or frame is None:
+            return CaptureResult(success=False, message=msg, accepted=False, phase="camera")
+        return self.calibration.capture_camera_frame(self._oriented(frame))
+
+    def _capture_and_validate_laser_frame(self):
+        ok, frame, msg = self._capture_frame_raw_retry(retries=3, backoff_sec=0.2)
+        if not ok or frame is None:
+            return CaptureResult(success=False, message=msg, accepted=False, phase="laser")
+        return self.calibration.capture_laser_frame(self._oriented(frame))
+
+    def _capture_and_validate_axis_frame(self):
+        ok, frame, msg = self._capture_frame_raw_retry(retries=3, backoff_sec=0.2)
+        if not ok or frame is None:
+            return CaptureResult(success=False, message=msg, accepted=False, phase="axis")
+        return self.calibration.capture_axis_frame(self._oriented(frame))
+
+    def _has_pending_calibration_jobs(self) -> bool:
+        return self.task_manager.is_running("calibration_task") or self.task_manager.is_running("calibration_recompute")
+
+    def _start_calibration_task(
+        self,
+        kind: str,
+        fn: Callable[[], Any],
+        *,
+        lock_names: tuple[str, ...] = ("file",),
+    ) -> None:
+        handle = self.task_manager.submit_io(
+            key="calibration_task",
+            fn=fn,
+            lock_names=lock_names,
+            drop_if_running=True,
+            on_result=lambda result: self._handle_calibration_result(kind, result),
+            on_error=lambda message, tb: self.statusBar().showMessage(f"Calibration worker failed: {message}", 4500),
+            on_finished=self._on_calibration_task_finished,
+        )
+        if handle is None:
+            self.statusBar().showMessage("Calibration task already running.", 2200)
+            return
+        self._refresh_controls()
+
+    def _handle_calibration_result(self, kind: str, result: Any) -> None:
+        if kind.startswith("capture_"):
+            self.statusBar().showMessage(result.message, 2500 if not result.success else 1200)
+            if (
+                kind == "capture_camera"
+                and getattr(result, "accepted", False)
+                and self.calibration.camera_valid_count == 1
+                and self.camera.uses_http_api
+                and not self._calibration_lock_ready
+                and not self._calibration_locking
+            ):
+                self._lock_camera_for_calibration()
+        elif kind == "run_camera":
+            self.statusBar().showMessage(result.message, 4500)
+            if result.success:
+                self.current_camera_part = self.calibration.camera_solution
+                if self.esp.is_connected:
+                    self._set_laser_calibration_lasers(True)
+                else:
+                    self.statusBar().showMessage(
+                        "ESP not connected. Turn ON laser manually for laser-capture phase.",
+                        5000,
+                    )
+        elif kind == "run_laser":
+            self.statusBar().showMessage(result.message, 4500)
+            if result.success:
+                self.current_laser_part = self.calibration.laser_solution
+        elif kind == "run_axis":
+            self.statusBar().showMessage(result.message, 4500)
+        elif kind == "save_bundle":
+            self.statusBar().showMessage(result.message, 5000)
+            if result.success and result.json_path is not None:
+                self.statusBar().showMessage(f"Calibration saved: {result.json_path}", 5000)
+
+    def _on_calibration_task_finished(self) -> None:
+        if self.calibration.state != CalibrationState.CAPTURE_LASER:
+            self._set_laser_calibration_lasers(False)
+        self._update_calib_views()
+        self._update_calibration_labels()
+        self._update_calibration_workflow_controls()
+        self._refresh_controls()
+
+    def _run_camera_calibration(self) -> None:
+        if self.calibration.state != CalibrationState.RUN_CAMERA_CAL:
+            self.statusBar().showMessage("Camera calibration is not ready yet.", 3000)
+            return
+        if self._has_pending_calibration_jobs():
+            self.statusBar().showMessage("Please wait for pending frame analysis.", 3000)
+            return
+        self._start_calibration_task("run_camera", self.calibration.run_camera_calibration)
+        self.statusBar().showMessage("Running camera calibration...", 2000)
+        self._update_calibration_workflow_controls()
+        self._refresh_controls()
+
+    def _run_laser_calibration(self) -> None:
+        if self.calibration.state != CalibrationState.RUN_LASER_CAL:
+            self.statusBar().showMessage("Laser calibration is not ready yet.", 3000)
+            return
+        if self._has_pending_calibration_jobs():
+            self.statusBar().showMessage("Please wait for pending frame analysis.", 3000)
+            return
+        self._set_laser_calibration_lasers(False)
+        self._start_calibration_task("run_laser", self.calibration.run_laser_calibration)
+        self.statusBar().showMessage("Running laser plane calibration...", 2000)
+        self._update_calibration_workflow_controls()
+        self._refresh_controls()
+
+    def _run_axis_calibration(self) -> None:
+        if self.calibration.state != CalibrationState.RUN_AXIS_CAL:
+            self.statusBar().showMessage("Axis calibration is not ready yet.", 3000)
+            return
+        if self._has_pending_calibration_jobs():
+            self.statusBar().showMessage("Please wait for pending frame analysis.", 3000)
+            return
+        self._start_calibration_task("run_axis", self.calibration.run_axis_calibration)
+        self.statusBar().showMessage("Running turntable axis calibration...", 2000)
+        self._update_calibration_workflow_controls()
+        self._refresh_controls()
+
+    def _validate_calibration(self) -> None:
+        if self.calibration.state not in {CalibrationState.READY_TO_SAVE, CalibrationState.SAVED}:
+            self.statusBar().showMessage("Full calibration is not ready yet.", 3000)
+            return
+        self.calibration_report_text.setPlainText(self.calibration.build_validation_report())
+        self._update_calibration_labels()
+
+    def _save_calibration_bundle(self) -> None:
+        if self.calibration.state not in {CalibrationState.READY_TO_SAVE, CalibrationState.SAVED}:
+            self.statusBar().showMessage("Complete camera + laser + axis calibration first.", 3000)
+            return
+        if self._has_pending_calibration_jobs():
+            self.statusBar().showMessage("Please wait for pending calibration tasks.", 3000)
+            return
+        output_name = self.calibration_output_name_input.text().strip()
+        if not output_name:
+            self.statusBar().showMessage("Enter a calibration name before saving.", 3000)
+            return
+        self._start_calibration_task(
+            "save_bundle",
+            lambda: self.calibration.save_bundle(output_name, False),
+        )
+        self.statusBar().showMessage("Saving full calibration bundle...", 2000)
+        self._update_calibration_workflow_controls()
+        self._refresh_controls()
+
+    def _load_calibration_raw_images(self) -> None:
+        base_dir = str(calibration_root())
+        folder = QFileDialog.getExistingDirectory(self, "Select Calibration Folder", base_dir)
+        if not folder:
+            return
+        session_dir = Path(folder)
+        raw_root = session_dir / "raw_images"
+        if not raw_root.exists():
+            QMessageBox.warning(self, "Raw images missing", f"raw_images folder not found in {session_dir}")
+            return
+        def _count_images(path: Path) -> int:
+            if not path.exists():
+                return 0
+            return len(
+                list(path.rglob("*.png"))
+                + list(path.rglob("*.jpg"))
+                + list(path.rglob("*.jpeg"))
+                + list(path.rglob("*.PNG"))
+                + list(path.rglob("*.JPG"))
+                + list(path.rglob("*.JPEG"))
+            )
+
+        camera_files = _count_images(raw_root / "camera")
+        laser_files = _count_images(raw_root / "laser")
+        axis_candidates = [
+            raw_root / "axis",
+            raw_root / "axis_calibration",
+            raw_root / "axis_calib",
+            raw_root / "turntable_axis",
+            raw_root / "axis_images",
+        ]
+        axis_dir = next((d for d in axis_candidates if d.exists()), raw_root / "axis")
+        axis_files = _count_images(axis_dir)
+        res_text = "-"
+        for sample in sorted((raw_root / "camera").glob("*.*")):
+            img = cv2.imread(str(sample), cv2.IMREAD_COLOR)
+            if img is not None:
+                res_text = resolution_text(img.shape[1], img.shape[0])
+                break
+        cal_json = session_dir / "calibration.json"
+        cal_status = "missing"
+        pattern_text = "-"
+        if cal_json.exists():
+            cal_status = "present"
+            try:
+                payload = json.loads(cal_json.read_text(encoding="utf-8"))
+                pattern = payload.get("pattern") or {}
+                inner = pattern.get("inner_corners") or {}
+                cols = inner.get("cols")
+                rows = inner.get("rows")
+                size = pattern.get("square_size_mm")
+                if cols and rows and size:
+                    pattern_text = f"{cols}x{rows} @ {size}mm"
+                    self.calibration_inner_cols_spin.setValue(int(cols))
+                    self.calibration_inner_rows_spin.setValue(int(rows))
+                    self.calibration_square_mm_spin.setValue(float(size))
+            except Exception:
+                pass
+        self.calibration_raw_session_dir = session_dir
+        self.calibration_raw_info_label.setText(
+            f"Loaded: {session_dir.name} | camera={camera_files} laser={laser_files} axis={axis_files} "
+            f"| resolution={res_text} | pattern={pattern_text} | calibration.json={cal_status}"
+        )
+        self.calibration_recompute_button.setEnabled(True)
+        self.calibration_recompute_status_label.setText("Ready to recompute from raw images.")
+
+    def _recompute_calibration_from_raw(self) -> None:
+        if self.calibration_raw_session_dir is None:
+            self.statusBar().showMessage("Load calibration raw images first.", 3000)
+            return
+        if self.task_manager.is_running("calibration_recompute"):
+            self.statusBar().showMessage("Recompute already running.", 3000)
+            return
+
+        session_dir = self.calibration_raw_session_dir
+        display_name = self.calibration_output_name_input.text().strip() or session_dir.name
+
+        def _job(*, cancel_token=None, progress_cb=None, message_cb=None):
+            return self.calibration.recompute_from_raw_images(
+                session_dir=session_dir,
+                display_name=display_name,
+                inner_cols=self.calibration_inner_cols_spin.value(),
+                inner_rows=self.calibration_inner_rows_spin.value(),
+                square_size_mm=float(self.calibration_square_mm_spin.value()),
+                laser_mode=self._laser_mode_label(),
+                progress_cb=progress_cb,
+                message_cb=message_cb,
+                cancel_token=cancel_token,
+            )
+
+        def _on_progress(payload: Any) -> None:
+            if isinstance(payload, tuple) and len(payload) == 3:
+                idx, total, stage = payload
+                self.calibration_recompute_status_label.setText(f"{stage}: {idx}/{total}")
+                return
+            if isinstance(payload, list) and len(payload) == 3:
+                idx, total, stage = payload
+                self.calibration_recompute_status_label.setText(f"{stage}: {idx}/{total}")
+                return
+            if isinstance(payload, dict):
+                idx = int(payload.get("idx", 0))
+                total = int(payload.get("total", 0))
+                stage = str(payload.get("stage", "progress"))
+                self.calibration_recompute_status_label.setText(f"{stage}: {idx}/{total}")
+
+        def _on_result(result: Any) -> None:
+            if hasattr(result, "success") and result.success:
+                self.statusBar().showMessage(result.message, 4000)
+                if result.json_path:
+                    self.statusBar().showMessage(f"Recomputed: {result.json_path}", 5000)
+            else:
+                message = getattr(result, "message", "Recompute failed.")
+                self.statusBar().showMessage(message, 5000)
+            self._update_calib_views()
+            self._update_calibration_labels()
+            self._update_calibration_workflow_controls()
+            self._refresh_controls()
+
+        def _on_error(message: str, tb: str) -> None:
+            self.calibration_recompute_status_label.setText("Recompute failed.")
+            self.statusBar().showMessage(f"Recompute failed: {message}", 5000)
+
+        self.calibration_recompute_status_label.setText("Recompute running...")
+        self.task_manager.submit_io(
+            key="calibration_recompute",
+            fn=_job,
+            lock_names=("file",),
+            on_progress=_on_progress,
+            on_message=lambda msg: self.calibration_recompute_status_label.setText(msg),
+            on_result=_on_result,
+            on_error=_on_error,
+            on_finished=self._on_calibration_task_finished,
+        )
+
+    def _abort_laser_calibration_capture(self) -> None:
+        if self.calibration.state != CalibrationState.CAPTURE_LASER:
+            return
+        if not self._confirm_abort_calibration():
+            return
+        self.statusBar().showMessage("Calibration aborted.", 3000)
+        self._update_calibration_workflow_controls()
+        self._refresh_controls()
+
+    def _capture_laser_calibration_frame(self) -> None:
+        if self.calibration.state != CalibrationState.CAPTURE_LASER:
+            self.statusBar().showMessage("Laser capture phase is not active.", 3500)
+            return
+        if not self.esp.is_connected:
+            self.statusBar().showMessage(
+                "ESP not connected. Ensure laser is manually ON while capturing laser calibration frames.",
+                4500,
+            )
+        self._start_calibration_task(
+            "capture_laser",
+            self._capture_and_validate_laser_frame,
+            lock_names=("camera", "file"),
+        )
+        self.statusBar().showMessage("Laser frame queued.", 1200)
+        self._update_calibration_workflow_controls()
+
+    def _abort_axis_calibration_capture(self) -> None:
+        if self.calibration.state != CalibrationState.CAPTURE_AXIS:
+            return
+        if not self._confirm_abort_calibration():
+            return
+        self.statusBar().showMessage("Calibration aborted.", 3000)
+        self._update_calibration_workflow_controls()
+        self._refresh_controls()
+
+    def _capture_axis_calibration_frame(self) -> None:
+        if self.calibration.state != CalibrationState.CAPTURE_AXIS:
+            self.statusBar().showMessage("Axis capture phase is not active.", 3500)
+            return
+        self._start_calibration_task(
+            "capture_axis",
+            self._capture_and_validate_axis_frame,
+            lock_names=("camera", "file"),
+        )
+        self.statusBar().showMessage("Axis frame queued.", 1200)
+        self._update_calibration_workflow_controls()
+
+    def _pick_bundle(self, title: str) -> Optional[Path]:
+        root = calibration_root()
+        root.mkdir(parents=True, exist_ok=True)
+        selected_dir = QFileDialog.getExistingDirectory(self, title, str(root))
+        if not selected_dir:
+            return None
+        path = Path(selected_dir) / "calibration.json"
+        return path if path.exists() else None
+
+    def _validate_loaded_full_bundle(self, payload: dict[str, Any]) -> tuple[bool, str, list[str]]:
+        warnings: list[str] = []
+        camera = payload.get("camera") or {}
+        intr = payload.get("camera_intrinsics") or {}
+        laser = payload.get("laser") or {}
+        laser_legacy = payload.get("laser_plane") or {}
+        axis = payload.get("axis") or {}
+
+        camera_matrix = camera.get("cameraMatrix") or intr.get("camera_matrix")
+        dist_coeffs = camera.get("distCoeffs") or intr.get("dist_coeffs")
+        if camera_matrix is None or dist_coeffs is None:
+            return False, "Camera intrinsics are missing in calibration.", warnings
+
+        laser_plane = laser.get("plane_A_B_C_D") or laser_legacy.get("plane_A_B_C_D")
+        if laser_plane is None or len(laser_plane) != 4:
+            return False, "Laser plane coefficients are missing.", warnings
+
+        if not isinstance(axis, dict) or not bool(axis.get("available", False)):
+            return False, "Turntable axis solution is missing.", warnings
+        axis_point = axis.get("axis_point")
+        axis_dir = axis.get("axis_direction")
+        if not axis_point or not axis_dir or len(axis_point) != 3 or len(axis_dir) != 3:
+            return False, "Turntable axis point/direction is incomplete.", warnings
+
+        current_identity = self._camera_identity()
+        cal_identity = payload.get("camera_identity") or {}
+        cal_rotate = cal_identity.get("rotate_90_ccw")
+        if cal_rotate is not None and bool(cal_rotate) != bool(self.rotate_capture_checkbox.isChecked()):
+            return (
+                False,
+                "Rotate 90deg CCW setting does not match calibration. Toggle it to match calibration before scan.",
+                warnings,
+            )
+
+        cal_res = (
+            (cal_identity.get("resolution") or {}).get("width"),
+            (cal_identity.get("resolution") or {}).get("height"),
+        )
+        cur_res = (
+            (current_identity.get("resolution") or {}).get("width"),
+            (current_identity.get("resolution") or {}).get("height"),
+        )
+        if all(isinstance(v, int) and v > 0 for v in (*cal_res, *cur_res)) and cal_res != cur_res:
+            warnings.append(
+                f"Resolution mismatch (calibration {cal_res[0]}x{cal_res[1]} vs current {cur_res[0]}x{cur_res[1]})."
+            )
+
+        cal_hash = (
+            payload.get("camera_identity_hash")
+            or payload.get("camera_source_id_hash")
+            or intr.get("camera_identity_hash")
+            or ""
+        )
+        cur_hash = self.calibration.compute_camera_identity_hash(current_identity)
+        if cal_hash and cal_hash != cur_hash:
+            warnings.append("Camera source hash differs from current camera source.")
+
+        return True, "", warnings
+
+    def _update_scan_bundle_banner(self) -> None:
+        if self.loaded_full_bundle is None:
+            self.scan_bundle_status_banner.setText("No calibration loaded.")
+            return
+        if self.loaded_full_bundle_valid:
+            if self.loaded_full_bundle_warnings:
+                text = "Calibration loaded with warnings:\n- " + "\n- ".join(self.loaded_full_bundle_warnings)
+            else:
+                text = "Calibration valid. Ready to scan."
+        else:
+            text = f"Calibration invalid for scan: {self.loaded_full_bundle_block_reason}"
+        self.scan_bundle_status_banner.setText(text)
+
+    def _revalidate_loaded_bundle(self) -> None:
+        if self.loaded_full_bundle is None:
+            self.loaded_full_bundle_valid = False
+            self.loaded_full_bundle_block_reason = ""
+            self.loaded_full_bundle_warnings = []
+            return
+        valid, block_reason, warnings = self._validate_loaded_full_bundle(self.loaded_full_bundle)
+        self.loaded_full_bundle_valid = valid
+        self.loaded_full_bundle_block_reason = block_reason
+        self.loaded_full_bundle_warnings = warnings
+
+    def _update_calibration_labels(self) -> None:
+        self.calibration_valid_count_label.setText(f"Camera invalid: {self.calibration.camera_invalid_count}")
+        self.calibration_invalid_count_label.setText(
+            f"Laser invalid: {self.calibration.laser_invalid_count}, Axis invalid: {self.calibration.axis_invalid_count}"
+        )
+        cam = self.calibration.camera_solution or {}
+        err = float(cam.get("reprojection_error", 0.0) or 0.0)
+        self.calibration_reprojection_label.setText(
+            "Reprojection error: -" if not cam else f"Reprojection error: {err:.4f}px"
+        )
+        if hasattr(self, "calibration_spectrum_status_label"):
+            path = self.calibration.spectrum_dial_path
+            name = path.name if path is not None else "Spectrum_dial"
+            self.calibration_spectrum_status_label.setText(f"Spectrum_dial: {name}")
+
+    def _reload_spectrum_dial(self, silent: bool = False) -> None:
+        result = self.calibration.reload_spectrum_dial()
+        path = self.calibration.spectrum_dial_path
+        if hasattr(self, "calibration_spectrum_status_label"):
+            if path is not None:
+                self.calibration_spectrum_status_label.setText(f"Spectrum_dial: {path.name}")
+            else:
+                self.calibration_spectrum_status_label.setText("Spectrum_dial: -")
+        if not silent:
+            self.statusBar().showMessage(result.message, 4000)
+
+    def _extract_remote_camera_preset(self, status: dict[str, Any]) -> dict[str, Any]:
+        zoom = status.get("zoom") or {}
+        focus = status.get("focus") or {}
+        exposure = status.get("exposure") or {}
+        white_balance = status.get("whiteBalance") or {}
+        capture = status.get("capture") or {}
+        return {
+            "zoom": float(zoom.get("current", 1.0) or 1.0),
+            "focusLocked": bool(focus.get("locked", False)),
+            "exposureLocked": bool(exposure.get("locked", False)),
+            "exposureOffset": float(exposure.get("offset", 0.0) or 0.0),
+            "whiteBalanceLocked": bool(white_balance.get("locked", False)),
+            "captureQuality": int(capture.get("quality", self.remote_capture_quality_spin.value()) or 95),
+            "timestampMs": int(time.time() * 1000),
+        }
+
+    def _prepare_calibration_camera_preset(self) -> Optional[dict[str, Any]]:
+        if not self.camera.uses_http_api:
+            return {
+                "zoom": 1.0,
+                "focusLocked": False,
+                "exposureLocked": False,
+                "exposureOffset": 0.0,
+                "whiteBalanceLocked": False,
+                "captureQuality": int(self.remote_capture_quality_spin.value()),
+                "timestampMs": int(time.time() * 1000),
+            }
+
+        self.camera.remote_set_capture_quality(self.remote_capture_quality_spin.value())
+        self.camera.remote_apply_laser_preset()
+        ok, status, _ = self.camera.get_remote_status()
+        if not ok or status is None:
+            return None
+        return self._extract_remote_camera_preset(status)
+
+    def _format_lock_state(self, state: Optional[dict[str, Any]]) -> str:
+        if not state:
+            return "Camera lock: -"
+        focus = state.get("focus") or {}
+        exposure = state.get("exposure") or {}
+        wb = state.get("whiteBalance") or {}
+        zoom = state.get("zoom") or {}
+        focus_text = "locked" if focus.get("locked") else "unlocked"
+        exp_text = "locked" if exposure.get("locked") else "unlocked"
+        wb_text = "locked" if wb.get("locked") else "unlocked"
+        zoom_text = zoom.get("current", "-")
+        return f"Camera lock: focus={focus_text}, exposure={exp_text}, wb={wb_text}, zoom={zoom_text}"
+
+    def _abort_calibration_without_prompt(self, message: str = "Calibration aborted.") -> None:
+        if self.calibration.state == CalibrationState.IDLE:
+            return
+        self.task_manager.cancel("calibration_task")
+        self.auto_capture_timer.stop()
+        self._set_laser_calibration_lasers(False)
+        self.calibration.abort_capture()
+        self._delete_session_dir_async(
+            self.calibration_session_dir,
+            key="delete_calibration_session",
+            done_message="Calibration session deleted.",
+        )
+        self.calibration_session_dir = None
+        self.statusBar().showMessage(message, 3200)
+        self._update_calibration_workflow_controls()
+        self._refresh_controls()
+
+    def _abort_scan_without_prompt(self, message: str = "Scan aborted.") -> None:
+        self.scan_abort_event.set()
+        self.task_manager.cancel("scan_preflight_task")
+        self.task_manager.cancel("scan_run_task")
+        self.task_manager.cancel("pointcloud_task")
+        if self.esp.is_connected:
+            self._queue_esp("ABORT", self.esp.abort, allow_during_scan=True)
+        self._delete_session_dir_async(
+            self.scan_session_dir,
+            key="delete_scan_session",
+            done_message="Scan session deleted.",
+        )
+        self.scan_session_dir = None
+        self.scan_mode = "idle"
+        self.scan_status_label.setText("Idle")
+        self.statusBar().showMessage(message, 3200)
+        self._refresh_controls()
+        self._update_header()
+
+    def _lock_camera_for_calibration(self) -> None:
+        if self.task_manager.is_running("calibration_lock"):
+            return
+        if self.calibration.state == CalibrationState.IDLE:
+            self.statusBar().showMessage("Start calibration session first.", 3000)
+            return
+
+        self._calibration_locking = True
+        self._calibration_lock_ready = False
+        self.calibration_lock_status_label.setText("Camera lock: in progress...")
+        self._refresh_controls()
+
+        def _job(*, cancel_token=None, progress_cb=None, message_cb=None):
+            return self.camera_lock_manager.lock_for_calibration(
+                cancel_token=cancel_token,
+                message_cb=message_cb,
+            )
+
+        def _on_result(outcome: Any) -> None:
+            self._calibration_locking = False
+            if not isinstance(outcome, CameraLockOutcome):
+                self.calibration_lock_status_label.setText("Camera lock: failed")
+                self._refresh_controls()
+                return
+            if outcome.status:
+                self.calibration_lock_state = outcome.status
+                self.calibration.set_camera_lock_state(outcome.status)
+                preset = self._extract_remote_camera_preset(outcome.status)
+                self.calibration.set_camera_preset(preset)
+                self.calibration_lock_status_label.setText(self._format_lock_state(outcome.status))
+            else:
+                self.calibration_lock_status_label.setText("Camera lock: unavailable")
+
+            proceed = True
+            if outcome.warnings:
+                warning_text = "Camera lock warnings:\n- " + "\n- ".join(outcome.warnings)
+                warning_text += "\n\nContinue anyway?"
+                reply = QMessageBox.question(
+                    self,
+                    "Camera Lock Warning",
+                    warning_text,
+                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                    QMessageBox.StandardButton.No,
+                )
+                proceed = reply == QMessageBox.StandardButton.Yes
+
+            if not proceed:
+                self._abort_calibration_without_prompt("Calibration cancelled due to camera lock warning.")
+                return
+
+            if not outcome.ok and not outcome.status:
+                self.statusBar().showMessage(outcome.message, 4000)
+            self._calibration_lock_ready = True
+            self._refresh_controls()
+
+        self.task_manager.submit_io(
+            key="calibration_lock",
+            fn=_job,
+            lock_names=("camera",),
+            on_message=self._append_scan_log,
+            on_result=_on_result,
+            on_error=lambda message, tb: self._on_lock_error(message, calibration=True),
+            on_finished=self._on_scan_task_finished,
+        )
+
+    def _lock_camera_for_scan(self) -> None:
+        if self.task_manager.is_running("scan_lock"):
+            return
+        if self.scan_session_dir is None:
+            self.statusBar().showMessage("Start scan session first.", 3000)
+            return
+
+        self._scan_locking = True
+        self._scan_lock_ready = False
+        self.scan_lock_status_label.setText("Camera lock: in progress...")
+        self._refresh_controls()
+
+        def _job(*, cancel_token=None, progress_cb=None, message_cb=None):
+            return self.camera_lock_manager.lock_for_scan(
+                cancel_token=cancel_token,
+                message_cb=message_cb,
+            )
+
+        def _on_result(outcome: Any) -> None:
+            self._scan_locking = False
+            if not isinstance(outcome, CameraLockOutcome):
+                self.scan_lock_status_label.setText("Camera lock: failed")
+                self._refresh_controls()
+                return
+            if outcome.status:
+                self.scan_lock_state = outcome.status
+                self.scan_lock_status_label.setText(self._format_lock_state(outcome.status))
+                if self.scan_manifest:
+                    self.scan_manifest["camera_lock_state"] = outcome.status
+                    self._write_scan_manifest(self.scan_manifest)
+            else:
+                self.scan_lock_status_label.setText("Camera lock: unavailable")
+
+            proceed = True
+            if outcome.warnings:
+                warning_text = "Camera lock warnings:\n- " + "\n- ".join(outcome.warnings)
+                warning_text += "\n\nContinue anyway?"
+                reply = QMessageBox.question(
+                    self,
+                    "Camera Lock Warning",
+                    warning_text,
+                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                    QMessageBox.StandardButton.No,
+                )
+                proceed = reply == QMessageBox.StandardButton.Yes
+
+            if not proceed:
+                self._scan_start_pending = False
+                self._abort_scan_without_prompt("Scan cancelled due to camera lock warning.")
+                return
+
+            if not outcome.ok and not outcome.status:
+                self.statusBar().showMessage(outcome.message, 4000)
+            self._scan_lock_ready = True
+            self._refresh_controls()
+            self._update_header()
+            if self._scan_start_pending:
+                self._scan_start_pending = False
+                self._start_scan_run_task()
+
+        self.task_manager.submit_io(
+            key="scan_lock",
+            fn=_job,
+            lock_names=("camera",),
+            on_message=self._append_scan_log,
+            on_result=_on_result,
+            on_error=lambda message, tb: self._on_lock_error(message, calibration=False),
+            on_finished=self._on_scan_task_finished,
+        )
+
+    def _on_lock_error(self, message: str, *, calibration: bool) -> None:
+        if calibration:
+            self._calibration_locking = False
+            self.calibration_lock_status_label.setText("Camera lock: failed")
+            self._refresh_controls()
+            self.statusBar().showMessage(f"Camera lock failed: {message}", 4500)
+        else:
+            self._scan_locking = False
+            self.scan_lock_status_label.setText("Camera lock: failed")
+            self._refresh_controls()
+            self.statusBar().showMessage(f"Camera lock failed: {message}", 4500)
+
+    def _update_calib_views(self) -> None:
+        mode = self.calibration_view_mode_combo.currentText()
+        payload = self.calibration.bundle_payload or {}
+        cam = self.calibration.camera_solution or {}
+        laser = self.calibration.laser_solution or {}
+        axis = self.calibration.axis_solution or {}
+        ready = self.calibration.state in {CalibrationState.READY_TO_SAVE, CalibrationState.SAVED}
+        simple = [
+            f"State: {self.calibration.state}",
+            f"Camera solved: {'yes' if bool(cam) else 'no'}",
+            f"Laser solved: {'yes' if bool(laser) else 'no'}",
+            f"Axis solved: {'yes' if bool(axis) else 'no'}",
+            f"Bundle ready: {'yes' if ready else 'no'}",
+        ]
+        self.calibration_simple_label.setText("\n".join(simple))
+        self.calibration_advanced_text.setPlainText(
+            json.dumps(
+                payload
+                if payload
+                else {
+                    "state": self.calibration.state,
+                    "camera": cam,
+                    "laser": laser,
+                    "axis": axis,
+                },
+                indent=2,
+            )
+        )
+        self.calibration_advanced_text.setVisible(mode == "Advanced")
+
+    def _on_tab_changed(self, index: int) -> None:
+        if self.tabs.tabText(index) == "ESP settings":
+            self._refresh_esp_ports()
+            if not self.esp.is_connected:
+                self.esp_ports_timer.start()
+        else:
+            self.esp_ports_timer.stop()
+
+    def _refresh_esp_ports(self) -> None:
+        if self.task_manager.is_running("esp_ports"):
+            return
+
+        def _job(*, cancel_token=None, progress_cb=None, message_cb=None):  # noqa: ARG001
+            return self.esp.list_ports()
+
+        def _done(ports: Any) -> None:
+            if not isinstance(ports, list):
+                ports = []
+            selected = self.esp_port_combo.currentText()
+            self.esp_port_combo.clear()
+            self.esp_port_combo.addItems(ports)
+            if selected:
+                idx = self.esp_port_combo.findText(selected)
+                if idx >= 0:
+                    self.esp_port_combo.setCurrentIndex(idx)
+                    return
+            preferred_ports = ["COM6"] if sys.platform.startswith("win") else ["/dev/ttyACM0", "/dev/ttyUSB0"]
+            for preferred in preferred_ports:
+                idx = self.esp_port_combo.findText(preferred)
+                if idx >= 0:
+                    self.esp_port_combo.setCurrentIndex(idx)
+                    return
+            if ports:
+                self.esp_port_combo.setCurrentIndex(0)
+
+        self.task_manager.submit_io(
+            key="esp_ports",
+            fn=_job,
+            lock_names=(),
+            on_result=_done,
+        )
+
+    def _connect_esp(self) -> None:
+        port = self.esp_port_combo.currentText().strip()
+        if not port:
+            self.statusBar().showMessage("Select COM port first.", 3000)
+            return
+        if self.task_manager.is_running("esp_connect"):
+            return
+
+        def _done(res: Any) -> None:
+            message = str(getattr(res, "message", "ESP connect finished."))
+            self._append_esp_log(message)
+            self.statusBar().showMessage(message, 3500)
+            if self.esp.is_connected:
+                self.esp_ports_timer.stop()
+            self._refresh_controls()
+            self._update_header()
+
+        self.task_manager.submit_io(
+            key="esp_connect",
+            fn=self.esp.connect,
+            args=(port, 115200),
+            lock_names=("esp",),
+            on_result=_done,
+            on_error=lambda message, tb: self.statusBar().showMessage(f"ESP connect failed: {message}", 4000),
+            on_finished=self._refresh_controls,
+        )
+
+    def _disconnect_esp(self) -> None:
+        if self.task_manager.is_running("esp_disconnect"):
+            return
+
+        def _job(*, cancel_token=None, progress_cb=None, message_cb=None):  # noqa: ARG001
+            self._esp_queue.clear()
+            self._esp_running = False
+            self.esp.disconnect(safe=True)
+            return EspResult(True, "ESP disconnected.")
+
+        def _done(res: Any) -> None:
+            self._set_laser_toggle_states(master=False, l1=False, l2=False)
+            self._suppress_esp_toggle_events = True
+            try:
+                self.esp_led_toggle.setChecked(False)
+            finally:
+                self._suppress_esp_toggle_events = False
+            self._append_esp_log(str(getattr(res, "message", "ESP disconnected.")))
+            self._refresh_controls()
+            self._update_header()
+
+        self.task_manager.submit_io(
+            key="esp_disconnect",
+            fn=_job,
+            lock_names=("esp",),
+            on_result=_done,
+            on_error=lambda message, tb: self.statusBar().showMessage(f"ESP disconnect failed: {message}", 4000),
+            on_finished=self._refresh_controls,
+        )
+
+    def _queue_esp(
+        self,
+        label: str,
+        fn: Callable[[], EspResult],
+        done_callback: Optional[Callable[[EspResult], None]] = None,
+        *,
+        allow_during_scan: bool = False,
+    ) -> None:
+        if not self.esp.is_connected:
+            self.statusBar().showMessage("Connect ESP first.", 3000)
+            return
+        if self.scan_mode != "idle" and not allow_during_scan:
+            self.statusBar().showMessage("ESP manual controls disabled during scan.", 3000)
+            return
+        self._esp_queue.append((label, fn, done_callback))
+        self._append_esp_log(f"Queued: {label}")
+        self._run_next_esp_command()
+
+    def _run_next_esp_command(self) -> None:
+        if self._esp_running or not self._esp_queue:
+            return
+        label, fn, done_callback = self._esp_queue[0]
+        self._esp_running = True
+        self._refresh_controls()
+        completed = {"done": False}
+
+        def _complete() -> None:
+            if completed["done"]:
+                return
+            completed["done"] = True
+            if self._esp_queue:
+                self._esp_queue.pop(0)
+            self._esp_running = False
+            self._refresh_controls()
+            self._run_next_esp_command()
+
+        def _on_result(res: Any) -> None:
+            if not isinstance(res, EspResult):
+                res = EspResult(False, str(res))
+            prefix = "OK" if res.success else "ERR"
+            self._append_esp_log(f"{prefix} {label}: {res.message}")
+            self.statusBar().showMessage(res.message, 2500)
+            if label == "STATUS" and res.success and isinstance(res.data, dict):
+                self.esp_status_label.setText(json.dumps(res.data))
+            if done_callback is not None:
+                done_callback(res)
+            _complete()
+
+        def _on_error(message: str, traceback_text: str) -> None:  # noqa: ARG001
+            _on_result(EspResult(False, f"{label} failed: {message}"))
+
+        handle = self.task_manager.submit_io(
+            key="esp_cmd",
+            fn=fn,
+            lock_names=("esp",),
+            drop_if_running=True,
+            on_result=_on_result,
+            on_error=_on_error,
+            on_finished=_complete,
+        )
+        if handle is None:
+            self._esp_running = False
+            QTimer.singleShot(50, self._run_next_esp_command)
+
+    def _queue_apply_motor(self) -> None:
+        microstep = int(self.esp_microstep_combo.currentText())
+        direction = 1 if self.esp_direction_combo.currentIndex() == 0 else 0
+
+        def _job() -> EspResult:
+            a = self.esp.set_microstep(microstep)
+            if not a.success:
+                return a
+            return self.esp.set_dir(direction)
+
+        self._queue_esp("Apply motor", _job)
+
+    def _queue_step_n(self) -> None:
+        steps = self.esp_step_n_spin.value()
+        pulse = self.esp_pulse_us_spin.value()
+        settle = self.esp_settle_ms_spin.value()
+        direction = 1 if self.esp_direction_combo.currentIndex() == 0 else 0
+        microstep = int(self.esp_microstep_combo.currentText())
+
+        def _job() -> EspResult:
+            a = self.esp.set_microstep(microstep)
+            if not a.success:
+                return a
+            b = self.esp.set_dir(direction)
+            if not b.success:
+                return b
+            return self.esp.step(steps, pulse, settle)
+
+        self._queue_esp("STEP N", _job)
+
+    def _queue_1rev(self, direction: int) -> None:
+        microstep = int(self.esp_microstep_combo.currentText())
+        steps = self.esp_motor_steps_rev_spin.value() * microstep
+        pulse = self.esp_pulse_us_spin.value()
+        settle = self.esp_settle_ms_spin.value()
+
+        def _job() -> EspResult:
+            a = self.esp.set_microstep(microstep)
+            if not a.success:
+                return a
+            b = self.esp.set_dir(direction)
+            if not b.success:
+                return b
+            return self.esp.step(steps, pulse, settle)
+
+        self._queue_esp("1 rev CW" if direction == 1 else "1 rev CCW", _job)
+
+    def _queue_blink_test(self) -> None:
+        mask = (1 if self.esp_blink_l1_checkbox.isChecked() else 0) | (2 if self.esp_blink_l2_checkbox.isChecked() else 0)
+        if mask == 0:
+            self.statusBar().showMessage("Select at least one laser to blink.", 2500)
+            return
+        count = self.esp_blink_count_spin.value()
+        delay_ms = self.esp_blink_delay_spin.value()
+
+        def _job() -> EspResult:
+            for _ in range(count):
+                on = self.esp.lasers(mask, True)
+                if not on.success:
+                    return on
+                time.sleep(delay_ms / 1000.0)
+                off = self.esp.lasers(mask, False)
+                if not off.success:
+                    return off
+                time.sleep(delay_ms / 1000.0)
+            return EspResult(True, f"Blink test done ({count} cycles).")
+
+        self._queue_esp("Blink test", _job)
+
+    def _set_laser_toggle_states(
+        self,
+        *,
+        master: Optional[bool] = None,
+        l1: Optional[bool] = None,
+        l2: Optional[bool] = None,
+    ) -> None:
+        self._suppress_esp_toggle_events = True
+        try:
+            if master is not None:
+                self.esp_lasers_master_toggle.setChecked(master)
+            if l1 is not None:
+                self.esp_l1_toggle.setChecked(l1)
+            if l2 is not None:
+                self.esp_l2_toggle.setChecked(l2)
+        finally:
+            self._suppress_esp_toggle_events = False
+
+    def _apply_individual_laser_states(self) -> None:
+        l1 = self.esp_l1_toggle.isChecked()
+        l2 = self.esp_l2_toggle.isChecked()
+
+        def _job() -> EspResult:
+            r1 = self.esp.laser(1, l1)
+            if not r1.success:
+                return r1
+            r2 = self.esp.laser(2, l2)
+            if not r2.success:
+                return r2
+            return EspResult(True, f"Laser states applied (L1={int(l1)}, L2={int(l2)}).")
+
+        self._queue_esp("Apply individual lasers", _job)
+
+    def _on_lasers_master_toggled(self, checked: bool) -> None:
+        if self._suppress_esp_toggle_events:
+            return
+        self.esp_l1_toggle.setEnabled(not checked)
+        self.esp_l2_toggle.setEnabled(not checked)
+        if checked:
+            self._set_laser_toggle_states(l1=True, l2=True)
+            self._queue_esp(
+                "Both lasers ON",
+                lambda: self.esp.lasers(3, True),
+            )
+        else:
+            self._apply_individual_laser_states()
+
+    def _on_laser_toggle_changed(self, laser_id: int, state: bool) -> None:
+        if self._suppress_esp_toggle_events:
+            return
+        if self.esp_lasers_master_toggle.isChecked():
+            return
+        self._queue_esp(
+            f"Laser{laser_id} {'on' if state else 'off'}",
+            lambda: self.esp.laser(laser_id, state),
+        )
+
+    def _on_led_toggled(self, state: bool) -> None:
+        if self._suppress_esp_toggle_events:
+            return
+        self._queue_esp(
+            f"LED {'on' if state else 'off'}",
+            lambda: self.esp.led(state),
+        )
+
+    def _queue_full_test(self) -> None:
+        if not self.esp.is_connected:
+            self.statusBar().showMessage("Connect ESP first.", 3000)
+            return
+        microstep = int(self.esp_microstep_combo.currentText())
+        pulse = self.esp_pulse_us_spin.value()
+        one_second_steps = max(1, int(1_000_000 / max(1, pulse * 2)))
+
+        def _job() -> EspResult:
+            # Full test sequence:
+            # 1) ~1s motor CW
+            # 2) stop for 1s
+            # 3) ~1s motor CCW
+            # 4) buzzer 0.8s
+            # 5) laser1+laser2 ON for 2s
+            # 6) all loads OFF
+            r = self.esp.set_microstep(microstep)
+            if not r.success:
+                return r
+            r = self.esp.enable_motor(True)
+            if not r.success:
+                return r
+            r = self.esp.sleep_motor(False)
+            if not r.success:
+                return r
+            r = self.esp.set_dir(1)
+            if not r.success:
+                return r
+            r = self.esp.step(one_second_steps, pulse, 0, timeout=8.0)
+            if not r.success:
+                return r
+            time.sleep(1.0)
+            r = self.esp.set_dir(0)
+            if not r.success:
+                return r
+            r = self.esp.step(one_second_steps, pulse, 0, timeout=8.0)
+            if not r.success:
+                return r
+            r = self.esp.buzz(800)
+            if not r.success:
+                return r
+            r = self.esp.lasers(3, True)
+            if not r.success:
+                return r
+            led_on = self.esp.led(True)
+            if not led_on.success:
+                return led_on
+            time.sleep(2.0)
+            self.esp.lasers(3, False)
+            self.esp.led(False)
+            self.esp.enable_motor(False)
+            return EspResult(True, "Full test complete.")
+
+        def _done(res: EspResult) -> None:
+            if res.success:
+                self._set_laser_toggle_states(master=False, l1=False, l2=False)
+                self._suppress_esp_toggle_events = True
+                try:
+                    self.esp_led_toggle.setChecked(False)
+                finally:
+                    self._suppress_esp_toggle_events = False
+                self.esp_l1_toggle.setEnabled(True)
+                self.esp_l2_toggle.setEnabled(True)
+
+        self._queue_esp("Full test", _job, done_callback=_done)
+
+    def _load_scan_bundle(self) -> None:
+        p = self._pick_bundle("Load Full Calibration Preset")
+        if p is None:
+            self.statusBar().showMessage("No calibration selected.", 2500)
+            return
+        try:
+            loaded_payload = json.loads(p.read_text(encoding="utf-8"))
+        except Exception as exc:  # noqa: BLE001
+            self.statusBar().showMessage(f"Failed to load calibration: {exc}", 4500)
+            return
+        if not isinstance(loaded_payload, dict):
+            self.statusBar().showMessage("Invalid calibration file format.", 4500)
+            return
+        if loaded_payload.get("type") != "full":
+            self.statusBar().showMessage("Only FULL calibration outputs can be loaded for scanning.", 4500)
+            return
+        self._apply_loaded_scan_bundle_payload(p, loaded_payload)
+        if self.loaded_full_bundle_valid:
+            if self.loaded_full_bundle_warnings:
+                self.statusBar().showMessage("Loaded full calibration output (with warnings).", 3500)
+            else:
+                self.statusBar().showMessage("Loaded full calibration output.", 2500)
+        else:
+            self.statusBar().showMessage(f"Loaded calibration is not scan-ready: {self.loaded_full_bundle_block_reason}", 5000)
+        self._refresh_controls()
+        self._update_header()
+
+    def _apply_loaded_scan_bundle_payload(self, path: Path, loaded_payload: dict[str, Any]) -> None:
+        valid, block_reason, warnings = self._validate_loaded_full_bundle(loaded_payload)
+        self.loaded_full_bundle = loaded_payload
+        self.loaded_full_bundle_path = path
+        self.loaded_full_bundle_dir = path.parent
+        self.loaded_full_bundle_valid = valid
+        self.loaded_full_bundle_block_reason = block_reason
+        self.loaded_full_bundle_warnings = warnings
+        cam = loaded_payload.get("camera_intrinsics") or {}
+        laser = loaded_payload.get("laser_plane") or {}
+        axis = loaded_payload.get("axis") or {}
+        camera_obj = loaded_payload.get("camera") or {}
+        matrix_present = bool(camera_obj.get("cameraMatrix") or cam.get("camera_matrix"))
+        dist_present = bool(camera_obj.get("distCoeffs") or cam.get("dist_coeffs"))
+        camera_hash = (
+            loaded_payload.get("camera_identity_hash")
+            or loaded_payload.get("camera_source_id_hash")
+            or cam.get("camera_identity_hash")
+            or "-"
+        )
+        self.scan_bundle_label.setText(f"{loaded_payload.get('calibration_session_id', '-')}\n{path.parent}")
+        self.scan_bundle_cam_label.setText(
+            f"hash={camera_hash}, "
+            f"res={(cam.get('resolution') or {}).get('width', '-') }x{(cam.get('resolution') or {}).get('height', '-')}, "
+            f"preset={'yes' if cam.get('camera_preset') else 'no'}, "
+            f"K={'yes' if matrix_present else 'no'}, dist={'yes' if dist_present else 'no'}"
+        )
+        self.scan_bundle_laser_label.setText(
+            f"plane={laser.get('plane_A_B_C_D', '-')}, residual={laser.get('residual_rms', '-')}, "
+            f"mode={laser.get('laser_mode', '-')}"
+        )
+        axis_res = (axis.get("residuals") or {}) if isinstance(axis, dict) else {}
+        self.scan_bundle_axis_label.setText(
+            f"axis_point={axis.get('axis_point', '-')}, axis_direction={axis.get('axis_direction', '-')}, "
+            f"residuals={{plane:{axis_res.get('plane_rms', '-')}, circle:{axis_res.get('circle_rms', '-')}}}"
+        )
+        self.scan_bundle_meta_label.setText(
+            f"created_at={loaded_payload.get('created_at', '-')}, "
+            f"pattern={((loaded_payload.get('pattern') or {}).get('inner_corners') or {})}, "
+            f"square_mm={(loaded_payload.get('pattern') or {}).get('square_size_mm', '-')}, "
+            f"reproj={(loaded_payload.get('camera') or {}).get('reprojection_error', '-')}"
+        )
+        self.pending_scan_camera_preset = loaded_payload.get("camera_preset")
+        if self.pending_scan_camera_preset is None and isinstance(cam, dict):
+            self.pending_scan_camera_preset = cam.get("camera_preset")
+        if self.pending_scan_camera_preset is not None and self.camera.uses_http_api:
+            preset_payload = dict(self.pending_scan_camera_preset)
+            self._remote_cmd(lambda: self.camera.remote_apply_preset_values(preset_payload))
+        self._update_scan_bundle_banner()
+
+    def _refresh_loaded_scan_bundle_from_disk(self) -> bool:
+        if self.loaded_full_bundle_path is None:
+            return False
+        path = self.loaded_full_bundle_path
+        if not path.exists():
+            self.loaded_full_bundle = None
+            self.loaded_full_bundle_valid = False
+            self.loaded_full_bundle_block_reason = f"Calibration file missing: {path}"
+            self.loaded_full_bundle_warnings = []
+            self._update_scan_bundle_banner()
+            return False
+        payload, err = self._load_calibration_payload_file(path)
+        if payload is None:
+            self.loaded_full_bundle_valid = False
+            self.loaded_full_bundle_block_reason = err
+            self.loaded_full_bundle_warnings = []
+            self._update_scan_bundle_banner()
+            return False
+        self._apply_loaded_scan_bundle_payload(path, payload)
+        return True
+
+    def _resolve_steps_per_capture(self, microstep: int, steps_per_rev: int) -> int:
+        if self.scan_step_mode_combo.currentText() == "Frames per revolution":
+            frames_per_rev = max(1, int(self.scan_frames_per_rev_spin.value()))
+            return max(1, int(round((steps_per_rev * microstep) / float(frames_per_rev))))
+        return max(1, int(self.scan_step_per_capture_spin.value()))
+
+    def _scan_start_block_reason(self) -> str:
+        if not self.camera.is_connected:
+            return "Connect camera first."
+        if not self.esp.is_connected:
+            return "Connect ESP first."
+        if self.loaded_full_bundle is None or self.loaded_full_bundle_path is None:
+            return "Load FULL calibration first."
+        if not self.loaded_full_bundle_valid:
+            return self.loaded_full_bundle_block_reason or "Loaded calibration is not valid."
+        if self._scan_locking:
+            return "Camera locking in progress."
+        if self.scan_mode != "idle":
+            return "Scan already running."
+        return ""
+
+    def _start_scan(self) -> None:
+        # Always refresh from disk so scan uses latest recomputed calibration of this session.
+        self._refresh_loaded_scan_bundle_from_disk()
+        block_reason = self._scan_start_block_reason()
+        if block_reason:
+            self.statusBar().showMessage(block_reason, 4000)
+            return
+
+        if self.loaded_full_bundle is None or self.loaded_full_bundle_path is None:
+            return
+
+        if self.loaded_full_bundle_warnings:
+            warning_text = "Calibration warnings detected:\n- " + "\n- ".join(self.loaded_full_bundle_warnings)
+            warning_text += "\n\nProceed anyway?"
+            reply = QMessageBox.question(
+                self,
+                "Calibration Warnings",
+                warning_text,
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            if reply != QMessageBox.StandardButton.Yes:
+                self.statusBar().showMessage("Scan cancelled due to calibration warning.", 3500)
+                return
+
+        name, ok = QInputDialog.getText(
+            self,
+            "Scan Session Name",
+            "Enter scan session folder name:",
+        )
+        if not ok:
+            return
+        valid, err, safe = validate_new_folder_name(scans_root(), name, "scan_session")
+        if not valid:
+            QMessageBox.warning(self, "Name already exists", err)
+            return
+
+        scan_dir = scans_root() / safe
+        scan_dir.mkdir(parents=True, exist_ok=False)
+        (scan_dir / "images").mkdir(parents=True, exist_ok=True)
+        (scan_dir / "logs").mkdir(parents=True, exist_ok=True)
+        self.scan_session_dir = scan_dir
+        self.scan_session_name = safe
+
+        microstep = int(self.scan_microstep_combo.currentText())
+        steps_per_rev = int(self.scan_motor_steps_rev_spin.value())
+        steps_per_capture = self._resolve_steps_per_capture(microstep, steps_per_rev)
+
+        self.scan_cfg = ScanConfig(
+            microstep=microstep,
+            motor_steps_per_rev=steps_per_rev,
+            pulse_us=self.scan_pulse_us_spin.value(),
+            settle_ms=self.scan_settle_ms_spin.value(),
+            step_per_capture=steps_per_capture,
+            total_rotation_deg=float(self.scan_rotation_deg_spin.value()),
+            direction=1 if self.scan_direction_combo.currentIndex() == 0 else 0,
+            use_laser1=self.scan_use_l1_checkbox.isChecked(),
+            use_laser2=self.scan_use_l2_checkbox.isChecked(),
+            capture_laser_off_reference=self.scan_capture_ref_checkbox.isChecked(),
+        )
+        self.scan_manifest = {}
+        self.scan_manifest_path = None
+        self._write_scan_manifest(
+            {
+                "session_name": self.scan_session_name,
+                "created_at": datetime.now().astimezone().isoformat(timespec="seconds"),
+                "calibration_ref": self._build_scan_calibration_ref(),
+                "frame_list": [],
+                "completed": False,
+                "camera_lock_state": None,
+            }
+        )
+        self.scan_lock_state = None
+        self._scan_lock_ready = False
+        self.scan_lock_status_label.setText("Camera lock: pending")
+        self.scan_mode = "preflight"
+        self.scan_abort_event.clear()
+        self.scan_status_label.setText("Pre-flight running")
+        self._refresh_controls()
+        self._update_header()
+        handle = self.task_manager.submit_io(
+            key="scan_preflight_task",
+            fn=self._scan_preflight_job,
+            lock_names=(),
+            on_message=self._append_scan_log,
+            on_result=self._on_scan_preflight_result,
+            on_error=lambda message, tb: self._on_scan_error(message),
+            on_cancelled=lambda: self._on_scan_cancelled("Pre-flight cancelled."),
+            on_finished=self._on_scan_task_finished,
+        )
+        if handle is None:
+            self.scan_mode = "idle"
+            self.scan_status_label.setText("Idle")
+            self.statusBar().showMessage("Scan pre-flight task is already running.", 3000)
+            self._refresh_controls()
+            self._update_header()
+
+    def _abort_scan(self) -> None:
+        if self.scan_mode == "idle":
+            return
+        reply = QMessageBox.warning(
+            self,
+            "Abort Scan",
+            "Abort will delete current session folder and all captured data. Continue?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if reply != QMessageBox.StandardButton.Yes:
+            return
+        self.scan_abort_event.set()
+        self.task_manager.cancel("scan_preflight_task")
+        self.task_manager.cancel("scan_run_task")
+        self.task_manager.cancel("pointcloud_task")
+        self._append_scan_log("Abort requested.")
+        if self.esp.is_connected:
+            self._queue_esp("ABORT", self.esp.abort, allow_during_scan=True)
+        self._delete_session_dir_async(
+            self.scan_session_dir,
+            key="delete_scan_session",
+            done_message="Scan session deleted.",
+        )
+        self.scan_session_dir = None
+
+    def _interruptible_sleep(self, seconds: float, cancel_token=None) -> None:
+        end = time.monotonic() + max(0.0, seconds)
+        while time.monotonic() < end:
+            if self.scan_abort_event.is_set() or (cancel_token is not None and cancel_token.is_cancelled):
+                break
+            time.sleep(0.02)
+
+    def _scan_preflight_job(self, *, cancel_token=None, progress_cb=None, message_cb=None) -> dict[str, Any]:  # noqa: ARG002
+        cfg = self.scan_cfg
+        if cfg is None:
+            return {"success": False, "message": "Missing scan config."}
+        if message_cb:
+            message_cb("Pre-flight started")
+        if self.pending_scan_camera_preset is not None and self.camera.uses_http_api:
+            preset_res = self.camera.remote_apply_preset_values(self.pending_scan_camera_preset)
+            if not preset_res.success:
+                return {"success": False, "message": f"Failed to apply calibration camera preset: {preset_res.message}"}
+        self.esp.set_microstep(cfg.microstep)
+        self.esp.enable_motor(True)
+        self.esp.sleep_motor(False)
+        if self.scan_abort_event.is_set() or (cancel_token is not None and cancel_token.is_cancelled):
+            return {"success": False, "message": "Pre-flight aborted."}
+        mask = cfg.laser_mask or 1
+        self.esp.lasers(mask, True)
+        self._interruptible_sleep(0.15, cancel_token)
+        if self.scan_abort_event.is_set() or (cancel_token is not None and cancel_token.is_cancelled):
+            return {"success": False, "message": "Pre-flight aborted."}
+        self.esp.lasers(mask, False)
+        self.esp.buzz(150)
+        self.esp.set_dir(1)
+        a = self.esp.step(cfg.full_rev_steps, cfg.pulse_us, cfg.settle_ms)
+        if not a.success:
+            return {"success": False, "message": a.message}
+        self._interruptible_sleep(1.0, cancel_token)
+        if self.scan_abort_event.is_set() or (cancel_token is not None and cancel_token.is_cancelled):
+            return {"success": False, "message": "Pre-flight aborted."}
+        self.esp.set_dir(0)
+        b = self.esp.step(cfg.full_rev_steps, cfg.pulse_us, cfg.settle_ms)
+        if not b.success:
+            return {"success": False, "message": b.message}
+        return {"success": True, "message": "Pre-flight complete."}
+
+    def _scan_run_job(self, *, cancel_token=None, progress_cb=None, message_cb=None) -> dict[str, Any]:
+        cfg = self.scan_cfg
+        if cfg is None:
+            return {"success": False, "message": "Missing scan config."}
+        if self.scan_session_dir is None:
+            return {"success": False, "message": "Scan session folder missing."}
+        total = cfg.total_positions
+        mask = cfg.laser_mask or 1
+        frame_entries: list[dict[str, Any]] = []
+        start_ms = int(time.time() * 1000)
+        images_dir = self.scan_session_dir / "images"
+        images_dir.mkdir(parents=True, exist_ok=True)
+        fmt = self.image_format_combo.currentText().lower().strip() or "jpg"
+        if message_cb:
+            message_cb("Scan started")
+        try:
+            for i in range(total):
+                if self.scan_abort_event.is_set() or (cancel_token is not None and cancel_token.is_cancelled):
+                    return {
+                        "success": False,
+                        "message": "Scan aborted.",
+                        "frames": frame_entries,
+                        "started_ms": start_ms,
+                        "ended_ms": int(time.time() * 1000),
+                    }
+
+                if i > 0:
+                    self.esp.set_dir(cfg.direction)
+                    step_res = self.esp.step(cfg.step_per_capture, cfg.pulse_us, cfg.settle_ms)
+                    if not step_res.success:
+                        return {
+                            "success": False,
+                            "message": step_res.message,
+                            "frames": frame_entries,
+                            "started_ms": start_ms,
+                            "ended_ms": int(time.time() * 1000),
+                        }
+
+                off_frame_oriented = None
+                off_rel_name = ""
+                if cfg.capture_laser_off_reference:
+                    ok_off, off_frame, off_msg = self._capture_frame_raw_retry(retries=3, backoff_sec=0.2)
+                    if not ok_off or off_frame is None:
+                        return {
+                            "success": False,
+                            "message": f"Laser-off reference capture failed: {off_msg}",
+                            "frames": frame_entries,
+                            "started_ms": start_ms,
+                            "ended_ms": int(time.time() * 1000),
+                        }
+                    off_frame_oriented = self._oriented(off_frame)
+
+                laser_on = self.esp.lasers(mask, True)
+                if not laser_on.success:
+                    return {
+                        "success": False,
+                        "message": laser_on.message,
+                        "frames": frame_entries,
+                        "started_ms": start_ms,
+                        "ended_ms": int(time.time() * 1000),
+                    }
+
+                ok, frame, msg = self._capture_frame_raw_retry(retries=3, backoff_sec=0.25)
+                self.esp.lasers(mask, False)
+                if not ok or frame is None:
+                    return {
+                        "success": False,
+                        "message": msg,
+                        "frames": frame_entries,
+                        "started_ms": start_ms,
+                        "ended_ms": int(time.time() * 1000),
+                    }
+
+                on_name = f"frame_{i:06d}.{fmt}"
+                on_path = images_dir / on_name
+                if not cv2.imwrite(str(on_path), self._oriented(frame)):
+                    return {
+                        "success": False,
+                        "message": f"Failed to save scan frame: {on_path}",
+                        "frames": frame_entries,
+                        "started_ms": start_ms,
+                        "ended_ms": int(time.time() * 1000),
+                    }
+                if off_frame_oriented is not None:
+                    ref_dir = images_dir / "reference"
+                    ref_dir.mkdir(parents=True, exist_ok=True)
+                    off_name = f"frame_{i:06d}_off.{fmt}"
+                    off_path = ref_dir / off_name
+                    if not cv2.imwrite(str(off_path), off_frame_oriented):
+                        return {
+                            "success": False,
+                            "message": f"Failed to save laser-off reference frame: {off_path}",
+                            "frames": frame_entries,
+                            "started_ms": start_ms,
+                            "ended_ms": int(time.time() * 1000),
+                        }
+                    off_rel_name = str(Path("reference") / off_name).replace("\\", "/")
+
+                angle_deg = float(i) * cfg.deg_per_frame
+                frame_entries.append(
+                    {
+                        "frame_index": int(i),
+                        "filename": on_name,
+                        "laser_on_filename": on_name,
+                        "laser_off_filename": off_rel_name,
+                        "angle_deg": float(angle_deg),
+                        "timestamp_ms": int(time.time() * 1000),
+                    }
+                )
+                pct = int(round(((i + 1) / max(1, total)) * 100.0))
+                if progress_cb:
+                    progress_cb({"pct": pct, "step": i + 1, "total": total})
+                if message_cb:
+                    message_cb(f"Captured {on_name} @ {angle_deg:.4f} deg")
+
+            self.esp.buzz(180)
+            return {
+                "success": True,
+                "message": "3D scan complete.",
+                "frames": frame_entries,
+                "started_ms": start_ms,
+                "ended_ms": int(time.time() * 1000),
+            }
+        finally:
+            try:
+                self.esp.lasers(3, False)
+            except Exception:
+                pass
+            try:
+                self.esp.enable_motor(False)
+            except Exception:
+                pass
+
+    def _scan_manifest_completed(self) -> bool:
+        if self.scan_session_dir is None:
+            return False
+        path = self.scan_session_dir / "scan.json"
+        if not path.exists():
+            return False
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except Exception:
+            return False
+        return bool(data.get("completed", False))
+
+    def _write_scan_manifest(self, payload: dict[str, Any]) -> None:
+        if self.scan_session_dir is None:
+            return
+        self.scan_manifest_path = self.scan_session_dir / "scan.json"
+        self.scan_manifest_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+        self.scan_manifest = payload
+
+    def _build_scan_calibration_ref(self) -> dict[str, Any]:
+        ref_dir = self.loaded_full_bundle_dir or (self.loaded_full_bundle_path.parent if self.loaded_full_bundle_path else None)
+        if ref_dir is None:
+            return {}
+        try:
+            rel_folder = ref_dir.relative_to(datasets_root())
+            rel_folder_str = str(rel_folder).replace("\\", "/")
+            rel_json = f"{rel_folder_str}/calibration.json"
+        except Exception:
+            rel_folder_str = str(ref_dir)
+            rel_json = str(ref_dir / "calibration.json")
+        return {
+            "calibration_folder": rel_folder_str,
+            "calibration_json_path": rel_json,
+        }
+
+    def _finalize_scan_manifest(self, result: dict[str, Any]) -> None:
+        if self.scan_session_dir is None or self.scan_cfg is None or self.loaded_full_bundle_path is None:
+            return
+        cfg = self.scan_cfg
+        frames = result.get("frames") if isinstance(result.get("frames"), list) else []
+        camera_info = self._camera_identity()
+        try:
+            cal_hash = self._file_sha256(self.loaded_full_bundle_path)
+        except Exception:
+            cal_hash = ""
+        esp_status = {}
+        if self.esp.is_connected:
+            status_res = self.esp.status()
+            if status_res.success and status_res.data is not None:
+                esp_status = status_res.data
+
+        payload = {
+            "session_name": self.scan_session_name,
+            "scan_started_ms": int(result.get("started_ms", int(time.time() * 1000))),
+            "scan_ended_ms": int(result.get("ended_ms", int(time.time() * 1000))),
+            "calibration_ref": {
+                "calibration_folder": self._build_scan_calibration_ref().get("calibration_folder", ""),
+                "calibration_json_path": self._build_scan_calibration_ref().get("calibration_json_path", ""),
+                "path": str(self.loaded_full_bundle_path),
+                "sha256": cal_hash,
+                "display_name": (self.loaded_full_bundle or {}).get("display_name", ""),
+                "created_at": (self.loaded_full_bundle or {}).get("created_at", ""),
+            },
+            "scan_settings": {
+                "microstep": cfg.microstep,
+                "motor_steps_per_rev": cfg.motor_steps_per_rev,
+                "pulse_us": cfg.pulse_us,
+                "settle_ms": cfg.settle_ms,
+                "steps_per_frame": cfg.step_per_capture,
+                "deg_per_step": cfg.deg_per_step,
+                "deg_per_frame": cfg.deg_per_frame,
+                "frames_total": cfg.total_positions,
+                "total_rotation_deg": cfg.total_rotation_deg,
+                "direction": cfg.direction,
+                "laser_mode": ("both" if cfg.use_laser1 and cfg.use_laser2 else ("laser2" if cfg.use_laser2 else "laser1")),
+                "capture_laser_off_reference": bool(cfg.capture_laser_off_reference),
+            },
+            "frame_list": frames,
+            "camera_info": {
+                "resolution": camera_info.get("resolution"),
+                "rotate_90_ccw": camera_info.get("rotate_90_ccw"),
+                "capture_mode": camera_info.get("capture_mode"),
+            },
+            "camera_lock_state": self.scan_lock_state,
+            "esp_status_snapshot": esp_status,
+            "completed": bool(result.get("success", False)),
+            "message": str(result.get("message", "")),
+        }
+        self._write_scan_manifest(payload)
+
+    def _on_scan_preflight_result(self, result: Any) -> None:
+        if not isinstance(result, dict):
+            result = {"success": False, "message": "Invalid pre-flight result."}
+        self._scan_start_pending = False
+        if result.get("success"):
+            reply = QMessageBox.question(
+                self,
+                "Pre-flight complete",
+                "System test ran.\nProceed to place object and start scanning?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.Yes,
+            )
+            if reply == QMessageBox.StandardButton.Yes:
+                place = QMessageBox.question(
+                    self,
+                    "Place object",
+                    "Place object on turntable, then click Yes to proceed.",
+                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                    QMessageBox.StandardButton.Yes,
+                )
+                if place == QMessageBox.StandardButton.Yes:
+                    self.scan_mode = "locking"
+                    self.scan_status_label.setText("Locking camera...")
+                    self._scan_start_pending = True
+                    self._set_preview_active(False)
+                    self._refresh_controls()
+                    self._update_header()
+                    self._lock_camera_for_scan()
+                    return
+                self._delete_session_dir_async(
+                    self.scan_session_dir,
+                    key="delete_scan_session",
+                    done_message="Scan session deleted.",
+                )
+                self.scan_session_dir = None
+                self.scan_mode = "idle"
+                self.scan_status_label.setText("Idle")
+        self._refresh_controls()
+        self._update_header()
+        return
+
+    def _start_scan_run_task(self) -> None:
+        self.scan_mode = "scan"
+        self.scan_status_label.setText("Scanning...")
+        self._set_preview_active(False)
+        self._refresh_controls()
+        self._update_header()
+        handle = self.task_manager.submit_io(
+            key="scan_run_task",
+            fn=self._scan_run_job,
+            lock_names=(),
+            on_message=self._append_scan_log,
+            on_progress=self._on_scan_progress,
+            on_result=self._on_scan_run_result,
+            on_error=lambda message, tb: self._on_scan_error(message),
+            on_cancelled=lambda: self._on_scan_cancelled("Scan cancelled."),
+            on_finished=self._on_scan_task_finished,
+        )
+        if handle is None:
+            self.scan_mode = "idle"
+            self.scan_status_label.setText("Idle")
+            self.statusBar().showMessage("Scan task is already running.", 3000)
+            self._refresh_controls()
+            self._update_header()
+
+    def _on_scan_progress(self, payload: Any) -> None:
+        if not isinstance(payload, dict):
+            return
+        pct = int(payload.get("pct", 0))
+        step = int(payload.get("step", 0))
+        total = int(payload.get("total", 0))
+        self.scan_progress_label.setText(f"Progress: {pct}%")
+        self.scan_step_label.setText(f"Step: {step}/{max(1, total)}")
+
+    def _on_scan_run_result(self, result: Any) -> None:
+        if not isinstance(result, dict):
+            result = {"success": False, "message": "Invalid scan result."}
+        self.scan_mode = "idle"
+        self.scan_status_label.setText("Completed" if result.get("success") else "Failed/Aborted")
+        self.statusBar().showMessage(str(result.get("message", "")), 6000)
+        self._finalize_scan_manifest(result)
+        if self.scan_manifest_path is not None:
+            self._append_scan_log(f"Scan manifest saved: {self.scan_manifest_path}")
+        self._set_preview_active(True)
+        self._refresh_controls()
+        self._update_header()
+
+    def _on_scan_error(self, message: str) -> None:
+        try:
+            if self.esp.is_connected:
+                self.esp.lasers(3, False)
+                self.esp.enable_motor(False)
+        except Exception:
+            pass
+        self.scan_mode = "idle"
+        self.scan_status_label.setText("Failed/Aborted")
+        self.statusBar().showMessage(f"Scan failed: {message}", 6000)
+        self._set_preview_active(True)
+        self._refresh_controls()
+        self._update_header()
+
+    def _on_scan_cancelled(self, message: str) -> None:
+        self.scan_mode = "idle"
+        self.scan_status_label.setText("Cancelled")
+        self.statusBar().showMessage(message, 4000)
+        self._set_preview_active(True)
+        self._refresh_controls()
+        self._update_header()
+
+    def _on_scan_task_finished(self) -> None:
+        self._refresh_controls()
+
+    def _append_esp_log(self, text: str) -> None:
+        stamp = time.strftime("%H:%M:%S")
+        self.esp_log_lines.append(f"[{stamp}] {text}")
+        self.esp_log_lines = self.esp_log_lines[-200:]
+        self._set_log_text_autoscroll(self.esp_log, "\n".join(self.esp_log_lines))
+
+    def _append_scan_log(self, text: str) -> None:
+        stamp = time.strftime("%H:%M:%S")
+        self.scan_log_lines.append(f"[{stamp}] {text}")
+        self.scan_log_lines = self.scan_log_lines[-200:]
+        self._set_log_text_autoscroll(self.scan_log, "\n".join(self.scan_log_lines))
+
+    def _camera_identity(self) -> dict[str, Any]:
+        if self.last_frame is not None:
+            w, h = frame_resolution(self._oriented(self.last_frame))
+        else:
+            w, h = self.camera.get_resolution()
+        return {
+            "camera_source_type": self.camera.source_type,
+            "camera_source_value": self.camera.source_value,
+            "capture_mode": "flutter_http" if self.camera.uses_http_api else "opencv_stream",
+            "resolution": {"width": int(w), "height": int(h)},
+            "rotate_90_ccw": bool(self.rotate_capture_checkbox.isChecked()),
+        }
+
+    def _ui_heartbeat_tick(self) -> None:
+        now = time.monotonic()
+        delta = now - self._ui_heartbeat_last
+        self._ui_heartbeat_last = now
+        if delta > 2.0:
+            self._append_scan_log(f"UI heartbeat lag detected: {delta:.2f}s")
+
+    def _preview_window_open(self) -> bool:
+        return self.preview_window is not None and self.preview_window.isVisible()
+
+    def _set_preview_active(self, active: bool) -> None:
+        if active and self.camera.is_connected:
+            if not self.frame_timer.isActive():
+                self.frame_timer.start()
+        else:
+            self.frame_timer.stop()
+
+    def _clear_preview(self) -> None:
+        if self.main_preview_label is not None:
+            self.main_preview_label.setText("Preview inactive")
+            self.main_preview_label.setPixmap(QPixmap())
+        if self.preview_window is not None:
+            self.preview_window.set_preview(None)
+
+    def _open_live_preview(self) -> None:
+        if self.preview_window is not None and self.preview_window.isVisible():
+            self.preview_window.raise_()
+            self.preview_window.activateWindow()
+            return
+        self.preview_window = CameraPreviewWindow(self)
+        self.preview_window.show()
+        self.preview_status_label.setText("Open")
+        self._refresh_remote_status()
+        self._set_preview_active(True)
+
+    def _on_preview_window_closed(self) -> None:
+        self.preview_window = None
+        self.preview_status_label.setText("Closed")
+
+    def _update_preview(self) -> None:
+        if not self.camera.is_connected:
+            return
+        if self.task_manager.is_running("preview_frame"):
+            return
+
+        def _job(*, cancel_token=None, progress_cb=None, message_cb=None):  # noqa: ARG001
+            with self.camera_access_lock:
+                ok, frame = self.camera.read_frame()
+            return {"ok": ok, "frame": frame}
+
+        def _done(payload: Any) -> None:
+            ok = bool(payload.get("ok")) if isinstance(payload, dict) else False
+            frame = payload.get("frame") if isinstance(payload, dict) else None
+            if not ok or frame is None:
+                return
+            self.last_frame = frame.copy()
+            oriented = self._oriented(frame)
+            self._set_preview(QPixmap.fromImage(frame_to_qimage(oriented)))
+            w, h = frame_resolution(oriented)
+            self.resolution_label.setText(resolution_text(w, h))
+            now = time.perf_counter()
+            if self._last_fps_time is not None:
+                dt = now - self._last_fps_time
+                if dt > 0:
+                    inst = 1.0 / dt
+                    self._smoothed_fps = inst if self._smoothed_fps == 0 else (0.88 * self._smoothed_fps + 0.12 * inst)
+                    self.fps_label.setText(f"{self._smoothed_fps:.1f}")
+            self._last_fps_time = now
+
+        self.task_manager.submit_io(
+            key="preview_frame",
+            fn=_job,
+            lock_names=("camera",),
+            drop_if_running=True,
+            on_result=_done,
+        )
+
+    def _oriented(self, frame):
+        return cv2.rotate(frame, cv2.ROTATE_90_COUNTERCLOCKWISE) if self.rotate_capture_checkbox.isChecked() else frame
+
+    def _set_preview(self, pixmap: Optional[QPixmap]) -> None:
+        if self.main_preview_label is not None:
+            if pixmap is None:
+                self.main_preview_label.setText("Preview inactive")
+                self.main_preview_label.setPixmap(QPixmap())
+            else:
+                target = self.main_preview_label.contentsRect().size()
+                self.main_preview_label.setPixmap(
+                    pixmap.scaled(target, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation)
+                )
+        if self.preview_window is not None:
+            self.preview_window.set_preview(pixmap)
+
+    def _refresh_controls(self) -> None:
+        connected = self.camera.is_connected
+        esp_connected = self.esp.is_connected
+        scan_running = (
+            self.scan_mode in {"preflight", "scan", "pointcloud", "locking"}
+            or self.task_manager.is_running("scan_preflight_task")
+            or self.task_manager.is_running("scan_run_task")
+        )
+        camera_busy = any(
+            self.task_manager.is_running(key)
+            for key in (
+                "camera_connect",
+                "camera_disconnect",
+                "manual_capture",
+                "remote_status",
+                "remote_cmd",
+                "calibration_preset",
+            )
+        )
+        calibration_busy = self.task_manager.is_running("calibration_task")
+        esp_connect_busy = any(self.task_manager.is_running(key) for key in ("esp_connect", "esp_disconnect"))
+        self._revalidate_loaded_bundle()
+        remote = self.camera.uses_http_api
+        # Keep ESP test-bench controls interactive while commands are queued/running.
+        esp_manual_ready = esp_connected and not scan_running
+        self.capture_button.setEnabled(
+            connected and not scan_running and not camera_busy and not calibration_busy
+        )
+        self.connect_button.setEnabled(not connected and not scan_running and not camera_busy and not esp_connect_busy)
+        self.disconnect_button.setEnabled(connected and not scan_running and not camera_busy and not esp_connect_busy)
+        self.open_preview_button.setEnabled(connected and not camera_busy and not scan_running)
+        self.source_combo.setEnabled(not connected and not scan_running and not camera_busy)
+        self.ip_url_input.setEnabled(
+            not connected and not camera_busy and self.source_combo.currentText() == "IP Camera URL"
+        )
+        for w in [
+            self.remote_zoom_apply,
+            self.remote_zoom_06_button,
+            self.remote_zoom_10_button,
+            self.remote_zoom_20_button,
+            self.remote_af_once_button,
+            self.focus_lock_checkbox,
+            self.remote_exposure_lock_checkbox,
+            self.remote_exposure_apply,
+            self.remote_wb_lock_checkbox,
+            self.remote_capture_quality_apply,
+            self.remote_apply_preset_button,
+        ]:
+            w.setEnabled(remote and connected and not scan_running and not camera_busy)
+        block_reason = self._scan_start_block_reason()
+        self.scan_start_button.setEnabled(not bool(block_reason))
+        self.scan_abort_button.setEnabled(scan_running)
+        self.scan_lock_button.setEnabled(
+            remote and connected and not scan_running and not self._scan_locking and self.scan_session_dir is not None
+        )
+        self.esp_connect_button.setEnabled(not esp_connected and not scan_running and not esp_connect_busy)
+        self.esp_disconnect_button.setEnabled(esp_connected and not esp_connect_busy)
+        self.esp_status_button.setEnabled(esp_manual_ready)
+        self.esp_apply_motor_button.setEnabled(esp_manual_ready)
+        self.esp_step_n_button.setEnabled(esp_manual_ready)
+        self.esp_1rev_cw_button.setEnabled(esp_manual_ready)
+        self.esp_1rev_ccw_button.setEnabled(esp_manual_ready)
+        self.esp_motor_enable_button.setEnabled(esp_manual_ready)
+        self.esp_motor_disable_button.setEnabled(esp_manual_ready)
+        self.esp_sleep_on_button.setEnabled(esp_manual_ready)
+        self.esp_sleep_off_button.setEnabled(esp_manual_ready)
+        self.esp_reset_driver_button.setEnabled(esp_manual_ready)
+        self.esp_lasers_master_toggle.setEnabled(esp_manual_ready)
+        self.esp_l1_toggle.setEnabled(esp_manual_ready and not self.esp_lasers_master_toggle.isChecked())
+        self.esp_l2_toggle.setEnabled(esp_manual_ready and not self.esp_lasers_master_toggle.isChecked())
+        self.esp_blink_button.setEnabled(esp_manual_ready)
+        self.esp_buzz_button.setEnabled(esp_manual_ready)
+        self.esp_led_toggle.setEnabled(esp_manual_ready)
+        self.esp_full_test_button.setEnabled(esp_manual_ready)
+        if self.scan_mode == "idle":
+            self.scan_status_label.setText("Ready" if not block_reason else f"Blocked: {block_reason}")
+        self._update_calibration_workflow_controls()
+        self._update_scan_bundle_banner()
+        self._update_calc_controls()
+        self._update_header()
+
+    def _update_header(self) -> None:
+        connected = self.camera.is_connected
+        ready = (
+            connected
+            and self.esp.is_connected
+            and self.loaded_full_bundle is not None
+            and self.loaded_full_bundle_valid
+            and self.scan_mode == "idle"
+        )
+        self.connection_badge.setText("Connected" if connected else "Disconnected")
+        self.mode_badge.setText("Mode: HTTP API" if self.camera.uses_http_api else ("Mode: Local/Stream" if connected else "Mode: -"))
+        self.ready_badge.setText("READY: YES" if ready else "READY: NO")
+
+    def resizeEvent(self, event) -> None:  # noqa: N802
+        super().resizeEvent(event)
+        if self.last_frame is not None:
+            self._set_preview(QPixmap.fromImage(frame_to_qimage(self._oriented(self.last_frame))))
+
+    def closeEvent(self, event: QCloseEvent) -> None:  # noqa: N802
+        self._save_prefs()
+        self.scan_abort_event.set()
+        self.task_manager.cancel("scan_preflight_task")
+        self.task_manager.cancel("scan_run_task")
+        self.task_manager.cancel("pointcloud_task")
+        self.task_manager.cancel("calibration_task")
+        self.task_manager.cancel("esp_cmd")
+        self.frame_timer.stop()
+        self.auto_capture_timer.stop()
+        self._ui_heartbeat_timer.stop()
+        self.esp.disconnect(safe=True)
+        self.esp.shutdown()
+        self.camera.disconnect()
+        self.task_manager.shutdown()
+        super().closeEvent(event)

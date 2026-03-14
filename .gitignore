@@ -1,0 +1,57 @@
+# Root-level repo hygiene
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+*.tmp
+*.temp
+*.log
+
+# Local tooling and SDK downloads
+.tooling/
+
+# Python environments and caches
+**/.venv/
+**/__pycache__/
+**/*.py[cod]
+.pytest_cache/
+.mypy_cache/
+
+# IDE/editor state
+**/.idea/
+**/.vscode/
+**/*.iml
+
+# Flutter / Dart generated state
+Mobile_camera/.dart_tool/
+Mobile_camera/.flutter-plugins
+Mobile_camera/.flutter-plugins-dependencies
+Mobile_camera/.metadata
+Mobile_camera/.pub-cache/
+Mobile_camera/.pub/
+Mobile_camera/build/
+Mobile_camera/android/.gradle/
+Mobile_camera/android/.kotlin/
+Mobile_camera/android/local.properties
+
+# Android / native intermediate outputs
+**/.cxx/
+**/cmake-build-*/
+
+# Generated datasets, captures, reports, and logs
+Desktop_Laser_scanner/LaserScannerDatasets/
+Desktop_Laser_scanner/record.txt
+codereport.md
+laser_line_extraction_report.txt
+Mobile_camera/report.txt
+
+# Large/generated asset payloads
+Desktop_Laser_scanner/assets/**
+!Desktop_Laser_scanner/assets/.gitkeep
+!Desktop_Laser_scanner/assets/calibration/
+!Desktop_Laser_scanner/assets/calibration/*.json
+Desktop_Laser_scanner/assets/calibration/*.png
+
+# Temporary images and debug artifacts
+**/tmp_*
+**/*_overlay.png

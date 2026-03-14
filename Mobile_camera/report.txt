@@ -1,0 +1,141 @@
+Flutter Camera Module - Implementation Report
+=============================================
+
+Date: 2026-02-02
+
+[1] Scope Implemented (Android-first)
+- Built a deterministic camera module app for laser-scan capture workflows.
+- Added live preview, remote HTTP capture endpoint, and camera control panel.
+- Explicitly excluded point-cloud, triangulation, and ESP/hardware integration.
+
+[2] Project Files Added
+- lib/screens/camera_screen.dart
+- lib/services/camera_controller_service.dart
+- lib/services/http_server.dart
+- lib/models/status.dart
+- lib/utils/network.dart
+
+[3] Existing Files Updated
+- lib/main.dart
+- pubspec.yaml
+- android/app/src/main/AndroidManifest.xml
+- README.md
+
+[4] MVP Features Delivered
+- Rear camera default startup and start/stop camera controls.
+- HTTP server on configurable port (default 8088).
+- `/status` and `/capture` endpoints with deterministic response headers.
+- Single-capture mutex protection (409 when capture is already running).
+- Focus controls: AF once + focus lock (if device supports).
+- Exposure controls: AE lock + exposure offset slider (if supported).
+- White balance lock surfaced as unsupported note in current Flutter camera API path.
+- Laser Scan Preset for stable capture defaults.
+- Save Locally toggle for debug output in app documents directory.
+- Keep Screen Awake toggle via wakelock.
+- READY indicator and test-capture button.
+- Wired-mode help (USB tethering + ADB reverse steps) in app and README.
+
+[5] Status Contract
+- `/status` JSON includes:
+  ready, serverPort, cameraInitialized, previewActive,
+  focus, exposure, whiteBalance, resolution,
+  lastCaptureId, lastCaptureTimestampMs
+
+[6] Validation Checklist
+- Android INTERNET/CAMERA/WAKE_LOCK permissions added.
+- Server lifecycle tied to app lifecycle (pause/background stops; resume restores).
+- Endpoint examples documented with curl commands.
+- `flutter pub get` completed successfully.
+- `flutter analyze` completed with no issues.
+
+[7] Integration Fix for Windows Desktop App
+- Added `GET /preview` endpoint returning JPEG preview snapshots.
+- Reused capture mutex behavior to avoid overlapping preview/capture operations.
+- Enables desktop app to show phone camera preview without requiring MJPEG `/video`.
+- Kept `POST /capture` as deterministic capture path used by desktop capture trigger.
+
+[8] Build + Device Install
+- Updated Android config compatibility (minSdk 23, ndkVersion 27.0.12077973).
+- Built debug APK successfully: `build/app/outputs/flutter-apk/app-debug.apk`.
+- Installed APK to device `A001` using Flutter install command.
+- Verified endpoint reachability from PC LAN with `curl` for `/status`.
+
+[9] Stability + Throughput + Remote Control Enhancements
+- Added high-frequency `GET /preview` path backed by camera image stream cache (instead of triggering still capture each preview request).
+- Reduced READY banner flapping by decoupling preview fetch from still-capture mutex path.
+- Added remote command API endpoints for PC control:
+  - `POST /control/focus`
+  - `POST /control/exposure`
+  - `POST /control/white-balance`
+  - `POST /control/preset`
+- Added exposure range metadata (`minOffset`, `maxOffset`) in `/status`.
+- Added in-app resolution preset selector (medium/high/veryHigh/max).
+
+[10] Deployment Refresh
+- Rebuilt debug APK after stability/control updates.
+- Reinstalled updated APK on device `A001`.
+
+[11] Bugfix Pass (Requested)
+- READY indicator stability improved by ensuring `/preview` no longer triggers still captures.
+- Added resolution preset control to address fixed 720p concern (user-selectable medium/high/veryHigh/max).
+- Added remote command surface to support PC-side control of focus/exposure/white-balance endpoints.
+
+[12] Zoom/Lens Control for Calibration FOV (Checkerboard Clipping Fix)
+- Problem tracked: calibration requires full checkerboard inner-corner visibility, but some devices needed ~0.6x FOV and app lacked zoom/lens control.
+- Added phone-side zoom/lens support in `camera_controller_service.dart`:
+  - camera option discovery for back cameras
+  - active camera switching with fallback behavior
+  - zoom min/max/current probing + runtime set
+  - optics settle delay before capture to avoid wrong-FOV frames after zoom/camera change
+- Added remote API coverage via existing `/control/*` router:
+  - `POST /control/zoom` with `{ "zoom": 0.6 }`
+  - `POST /control/camera` with `{ "cameraId": "camera_1" }`
+- Updated `/status` payload with:
+  - `zoom` block (supported/min/max/current/preferredForCalibration/camera fields)
+  - `cameras` list for PC dropdown population
+- Added phone UI controls in `camera_screen.dart`:
+  - camera dropdown
+  - zoom slider
+  - quick presets [0.6x] [1.0x] [2.0x]
+  - Calibration FOV Preset
+- Added explicit calibration requirement comment in code:
+  - full inner-corner pattern must be visible; clipped boards are invalid.
+- Validation: `flutter analyze` passed, debug APK built, and APK installed to device `A001`.
+
+[13] Performance + Control Reliability Patch (CMF/Android feedback)
+- Added phone-side performance tuning for preview encoding:
+  - reduced JPEG encode cadence for `/preview`
+  - downsampled YUV frames before JPEG encode to reduce CPU load and UI lag
+- Improved 0.6x workflow:
+  - added explicit 0.6x availability hint in UI
+  - added `Try Widest Lens` action to switch among exposed rear cameras when zoom ratio cannot go below 1.0
+  - strengthened 0.6x fallback path in service (`selectWidestBackCamera`)
+- Fixed exposure slider glitching:
+  - slider now updates local UI while dragging
+  - camera API call is sent once on drag-end (no rapid call storm)
+  - slider is disabled when AE lock is enabled with clear hint
+- AWB lock behavior clarified:
+  - switch now responds with explicit unsupported message when device/plugin path does not expose AWB lock
+  - noted limitation: current Flutter `camera` + CameraX path often does not provide AWB lock controls
+- Important device caveat:
+  - if plugin exposes only one rear camera for the device path, forcing true 0.6x from this stack is not guaranteed;
+    fallback is to widest exposed lens, or move board farther / use smaller checkerboard.
+
+[14] Native CameraX Zoom Ratio Integration (Android 16 / CMF Phone 2 Pro)
+- Problem logged: checkerboard calibration requires full inner-corner visibility; current FOV in app clipped the board unless ~0.6x was available.
+- Root cause: Flutter camera plugin path did not reliably expose logical multi-camera zoom-out (<1.0) on target device.
+- Fix implemented: introduced native Android CameraX controller bridged to Flutter via MethodChannel `scanner_camera_native`.
+- Native methods added:
+  - `getZoomState`
+  - `setZoomRatio`
+  - `captureJpegBytes`
+  - `getPreviewJpegBytes`
+  - `applyCalibrationPreset`
+  - `autoFocusOnce`
+- HTTP path integration kept deterministic for PC control:
+  - `GET /status` now reflects native zoom and permission/error state
+  - `POST /control/zoom` uses native zoom ratio set
+  - `POST /capture` returns native CameraX JPEG bytes
+- Added Android native preview surface (`scanner_camera_native_preview`) to reduce UI lag and avoid plugin preview jitter.
+- Added clear fallback note when 0.6x is unsupported (`minZoomRatio >= 1.0`): move back or use smaller board.
+- Validation completed: `flutter analyze` clean, debug APK build success, and install flow verified.
