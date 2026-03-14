@@ -69,6 +69,7 @@ class FullCalibrationManager:
         self.reload_spectrum_dial()
 
     def _reset_runtime(self) -> None:
+        self._shutdown_write_pool()
         self.state = CalibrationState.IDLE
         self.project_root: Optional[Path] = None
         self.working_root: Optional[Path] = None
@@ -114,6 +115,8 @@ class FullCalibrationManager:
         self._camera_invalid = 0
         self._laser_invalid = 0
         self._axis_invalid = 0
+        self._capture_write_pool: Optional[ThreadPoolExecutor] = None
+        self._pending_write_futures: list[Any] = []
 
         self.bundle_payload: Optional[dict[str, Any]] = None
         self.camera_solution: Optional[dict[str, Any]] = None
@@ -268,11 +271,14 @@ class FullCalibrationManager:
             return CaptureResult(False, "Camera capture phase is not active.", phase="camera")
         if self.camera_images_dir is None or self.camera_annotated_dir is None:
             return CaptureResult(False, "Calibration session not initialized.", phase="camera")
+        try:
+            self._check_pending_write_errors()
+        except Exception as exc:  # noqa: BLE001
+            return CaptureResult(False, f"Background calibration write failed: {exc}", phase="camera")
 
         filename = f"camera_{self._camera_index:04d}.png"
         self._camera_index += 1
         image_path = self.camera_images_dir / filename
-        cv2.imwrite(str(image_path), frame)
 
         found, corners, annotated = self._detect_checkerboard(frame, (self.inner_cols, self.inner_rows))
         accepted = False
@@ -302,12 +308,17 @@ class FullCalibrationManager:
             2,
             cv2.LINE_AA,
         )
-        cv2.imwrite(str(annotated_path), annotated)
         self._log_detection("camera", filename, accepted, note)
 
-        if not accepted:
-            self._safe_unlink(image_path)
-            self._safe_unlink(annotated_path)
+        if accepted:
+            self._submit_capture_write(
+                self._persist_capture_assets,
+                image_path,
+                frame.copy(),
+                annotated_path,
+                annotated.copy(),
+            )
+        else:
             image_path = None
             annotated_path = None
 
@@ -321,6 +332,10 @@ class FullCalibrationManager:
             return OperationResult(False, "Camera calibration is not ready.")
         if self.camera_valid_count < self.camera_target:
             return OperationResult(False, "Not enough valid camera images.")
+        try:
+            self._flush_pending_writes()
+        except Exception as exc:  # noqa: BLE001
+            return OperationResult(False, f"Pending calibration writes failed: {exc}")
 
         object_points = [sample["object_points"] for sample in self._camera_valid]
         image_points = [sample["corners"] for sample in self._camera_valid]
@@ -364,11 +379,14 @@ class FullCalibrationManager:
             return CaptureResult(False, "Laser capture phase is not active.", phase="laser")
         if self.laser_images_dir is None or self.laser_annotated_dir is None:
             return CaptureResult(False, "Calibration session not initialized.", phase="laser")
+        try:
+            self._check_pending_write_errors()
+        except Exception as exc:  # noqa: BLE001
+            return CaptureResult(False, f"Background calibration write failed: {exc}", phase="laser")
 
         filename = f"laser_{self._laser_index:04d}.png"
         self._laser_index += 1
         image_path = self.laser_images_dir / filename
-        cv2.imwrite(str(image_path), frame)
 
         found, corners, annotated = self._detect_checkerboard(frame, (self.inner_cols, self.inner_rows))
         stripe_points, stripe_mask, overlay = self._extract_laser_stripe_points_robust(frame, corners if found else None)
@@ -395,9 +413,6 @@ class FullCalibrationManager:
         if stripe_points:
             for x, y in stripe_points[:: max(1, len(stripe_points) // 150)]:
                 cv2.circle(annotated, (int(x), int(y)), 1, (0, 255, 255), -1)
-        if accepted and stripe_mask is not None and self.laser_debug_dir is not None:
-            self._save_laser_debug_image(frame, stripe_mask, overlay, Path(filename).stem, self.laser_debug_dir)
-
         annotated_path = self.laser_annotated_dir / f"{Path(filename).stem}_annotated.png"
         cv2.putText(
             annotated,
@@ -409,14 +424,20 @@ class FullCalibrationManager:
             2,
             cv2.LINE_AA,
         )
-        cv2.imwrite(str(annotated_path), annotated)
         self._log_detection("laser", filename, accepted, note)
 
-        if not accepted:
-            self._safe_unlink(image_path)
-            self._safe_unlink(annotated_path)
-            if self.laser_debug_dir is not None:
-                self._remove_laser_debug_images(Path(filename).stem, self.laser_debug_dir)
+        if accepted:
+            self._submit_capture_write(
+                self._persist_laser_capture_assets,
+                image_path,
+                frame.copy(),
+                annotated_path,
+                annotated.copy(),
+                Path(filename).stem,
+                stripe_mask.copy() if stripe_mask is not None else None,
+                overlay.copy() if overlay is not None else None,
+            )
+        else:
             image_path = None
             annotated_path = None
 
@@ -432,6 +453,10 @@ class FullCalibrationManager:
             return OperationResult(False, "Run camera calibration first.")
         if self.laser_valid_count < self.laser_target:
             return OperationResult(False, "Not enough valid laser images.")
+        try:
+            self._flush_pending_writes()
+        except Exception as exc:  # noqa: BLE001
+            return OperationResult(False, f"Pending calibration writes failed: {exc}")
 
         camera_matrix = np.asarray(self.camera_solution["cameraMatrix"], dtype=np.float64)
         dist_coeffs = np.asarray(self.camera_solution["distCoeffs"], dtype=np.float64).reshape(-1, 1)
@@ -476,11 +501,14 @@ class FullCalibrationManager:
             return CaptureResult(False, "Axis capture phase is not active.", phase="axis")
         if self.axis_images_dir is None or self.axis_annotated_dir is None:
             return CaptureResult(False, "Calibration session not initialized.", phase="axis")
+        try:
+            self._check_pending_write_errors()
+        except Exception as exc:  # noqa: BLE001
+            return CaptureResult(False, f"Background calibration write failed: {exc}", phase="axis")
 
         filename = f"axis_{self._axis_index:04d}.png"
         self._axis_index += 1
         image_path = self.axis_images_dir / filename
-        cv2.imwrite(str(image_path), frame)
 
         found, corners, annotated = self._detect_checkerboard(frame, (self.inner_cols, self.inner_rows))
         accepted = bool(found and corners is not None)
@@ -501,12 +529,17 @@ class FullCalibrationManager:
             2,
             cv2.LINE_AA,
         )
-        cv2.imwrite(str(annotated_path), annotated)
         self._log_detection("axis", filename, accepted, note)
 
-        if not accepted:
-            self._safe_unlink(image_path)
-            self._safe_unlink(annotated_path)
+        if accepted:
+            self._submit_capture_write(
+                self._persist_capture_assets,
+                image_path,
+                frame.copy(),
+                annotated_path,
+                annotated.copy(),
+            )
+        else:
             image_path = None
             annotated_path = None
 
@@ -522,6 +555,10 @@ class FullCalibrationManager:
             return OperationResult(False, "Run camera calibration first.")
         if self.axis_valid_count < max(8, self.axis_target):
             return OperationResult(False, "Need at least 8 valid axis images.")
+        try:
+            self._flush_pending_writes()
+        except Exception as exc:  # noqa: BLE001
+            return OperationResult(False, f"Pending calibration writes failed: {exc}")
 
         camera_matrix = np.asarray(self.camera_solution["cameraMatrix"], dtype=np.float64)
         dist_coeffs = np.asarray(self.camera_solution["distCoeffs"], dtype=np.float64).reshape(-1, 1)
@@ -584,6 +621,10 @@ class FullCalibrationManager:
             return SaveResult(False, "Calibration session folder missing.")
         if self.camera_solution is None or self.laser_solution is None or self.axis_solution is None:
             return SaveResult(False, "Full calibration (camera + laser + axis) is required before save.")
+        try:
+            self._flush_pending_writes()
+        except Exception as exc:  # noqa: BLE001
+            return SaveResult(False, f"Pending calibration writes failed: {exc}")
 
         target_dir = self.working_root
         target_dir.mkdir(parents=True, exist_ok=True)
@@ -1323,6 +1364,68 @@ class FullCalibrationManager:
             FullCalibrationManager._safe_unlink(out_dir / name)
             FullCalibrationManager._safe_unlink(out_dir / "Line_Only_images" / name)
             FullCalibrationManager._safe_unlink(out_dir / "Line_Stripped_images" / name)
+
+    def _ensure_write_pool(self) -> ThreadPoolExecutor:
+        if self._capture_write_pool is None:
+            self._capture_write_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="calibration-write")
+        return self._capture_write_pool
+
+    def _submit_capture_write(self, fn: Any, *args: Any) -> None:
+        self._pending_write_futures = [future for future in self._pending_write_futures if not future.done()]
+        future = self._ensure_write_pool().submit(fn, *args)
+        self._pending_write_futures.append(future)
+
+    def _check_pending_write_errors(self) -> None:
+        remaining: list[Any] = []
+        for future in self._pending_write_futures:
+            if future.done():
+                exc = future.exception()
+                if exc is not None:
+                    self._pending_write_futures = []
+                    raise exc
+            else:
+                remaining.append(future)
+        self._pending_write_futures = remaining
+
+    def _flush_pending_writes(self) -> None:
+        futures = list(self._pending_write_futures)
+        if not futures:
+            return
+        wait(futures)
+        self._pending_write_futures = []
+        for future in futures:
+            exc = future.exception()
+            if exc is not None:
+                raise exc
+
+    def _shutdown_write_pool(self) -> None:
+        pool = getattr(self, "_capture_write_pool", None)
+        futures = list(getattr(self, "_pending_write_futures", []))
+        if futures:
+            wait(futures)
+        if pool is not None:
+            pool.shutdown(wait=True, cancel_futures=False)
+
+    @staticmethod
+    def _persist_capture_assets(image_path: Path, frame: np.ndarray, annotated_path: Path, annotated: np.ndarray) -> None:
+        if not cv2.imwrite(str(image_path), frame):
+            raise RuntimeError(f"Failed to write calibration image: {image_path}")
+        if not cv2.imwrite(str(annotated_path), annotated):
+            raise RuntimeError(f"Failed to write annotated image: {annotated_path}")
+
+    def _persist_laser_capture_assets(
+        self,
+        image_path: Path,
+        frame: np.ndarray,
+        annotated_path: Path,
+        annotated: np.ndarray,
+        stem: str,
+        stripe_mask: Optional[np.ndarray],
+        overlay: Optional[np.ndarray],
+    ) -> None:
+        self._persist_capture_assets(image_path, frame, annotated_path, annotated)
+        if stripe_mask is not None and self.laser_debug_dir is not None:
+            self._save_laser_debug_image(frame, stripe_mask, overlay, stem, self.laser_debug_dir)
             FullCalibrationManager._safe_unlink(out_dir / "Line_Masks" / name)
             FullCalibrationManager._safe_unlink(out_dir / "Line_Overlay_images" / name)
 

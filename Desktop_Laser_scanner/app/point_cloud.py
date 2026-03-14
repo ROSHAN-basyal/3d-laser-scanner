@@ -208,139 +208,82 @@ def extract_stripe_points(
     h, w = image_bgr.shape[:2]
     roi_mask = _build_roi_mask(w, h, config)
     mode = "dual" if optional_reference_bgr is not None and optional_reference_bgr.shape == image_bgr.shape else "single"
-    primary_points, primary_debug, primary_metrics = _extract_stripe_points_line_detection(
+    diff_debug = _compute_intensity_difference_roi(
         image_bgr=image_bgr,
         roi_mask=roi_mask,
         config=config,
-        optional_reference_bgr=optional_reference_bgr,
+        reference_bgr=optional_reference_bgr,
     )
-    primary_metrics["mode"] = mode
-    if bool(primary_metrics.get("success", False)):
-        return primary_points.astype(np.float32), primary_debug, primary_metrics
-    primary_reason = str(primary_metrics.get("reason", "")).strip()
+    diff_roi = diff_debug["difference_roi"]
+    if np.count_nonzero(diff_roi) == 0:
+        debug = {
+            "mask_raw": diff_debug["candidate"],
+            "mask_clean": diff_debug["difference_roi"],
+            "selected": diff_debug["difference_roi"],
+            "response": diff_debug["difference_gray"],
+            "mask": diff_debug["difference_roi"],
+            "overlay": diff_debug["overlay"],
+            "seed": diff_debug["candidate"],
+            "roi": roi_mask,
+            "intensity_difference": diff_debug["difference_gray"],
+            "difference_binary": diff_debug["candidate"],
+            "difference_roi": diff_debug["difference_roi"],
+        }
+        return np.empty((0, 2), dtype=np.float32), debug, {
+            "success": False,
+            "mode": mode,
+            "reason": "intensity-difference ROI empty",
+            "num_points": 0,
+            "success_min_points": max(8, int(config.min_component_area // 10)),
+            "difference_threshold": float(diff_debug["threshold"]),
+            "candidate_pixels": int(np.count_nonzero(diff_debug["candidate"])),
+            "roi_pixels": 0,
+        }
 
-    percentile = float(np.clip(config.intensity_percentile, 80.0, 99.9))
-    adaptive_percentile = max(80.0, min(99.9, percentile * float(config.threshold_scale)))
-    seg_cfg = HorusSegmentationConfig(
-        red_channel=config.red_channel,
-        threshold_enable=config.threshold_enable,
-        threshold_value=max(0, min(255, int(config.threshold_value))),
-        blur_enable=config.blur_enable,
-        blur_value=max(0, int(config.blur_value)),
-        window_enable=config.window_enable,
-        window_value=max(0, int(config.window_value)),
-        refinement_method=config.refinement_method,
-        adaptive_threshold=config.adaptive_threshold,
-        adaptive_percentile=adaptive_percentile,
-        adaptive_floor=8,
-        min_points=max(8, int(config.min_component_area // 8)),
+    diff_source = diff_debug["difference_float"]
+    response = _multiscale_ridge_response(diff_source, sigmas=(1.0, 1.6, 2.2))
+    response = response * (diff_roi > 0).astype(np.float32)
+
+    points_uv, ridge_mask = _steger_subpixel_points(
+        source=diff_source,
+        response=response,
+        support_mask=diff_roi,
+        offset_max=0.9,
+        response_percentile=68.0,
+        min_component_area=max(8, int(config.min_component_area // 4)),
     )
-
-    seed_points, seed_mask, horus_metrics = segment_laser_line(
-        image_bgr,
-        seg_cfg,
-        roi_mask=roi_mask,
-        background_bgr=optional_reference_bgr,
-    )
-    if seed_points.shape[0] < max(10, int(config.min_component_area // 10)):
-        relaxed = HorusSegmentationConfig(
-            red_channel=config.red_channel,
-            threshold_enable=True,
-            threshold_value=max(8, int(config.threshold_value * 0.7)),
-            blur_enable=True,
-            blur_value=max(1, int(config.blur_value)),
-            window_enable=True,
-            window_value=max(4, int(config.window_value) + 2),
-            refinement_method="SGF",
-            adaptive_threshold=True,
-            adaptive_percentile=max(88.0, adaptive_percentile - 4.0),
-            adaptive_floor=6,
-            min_points=8,
-        )
-        seed_points, seed_mask, horus_metrics = segment_laser_line(
-            image_bgr,
-            relaxed,
-            roi_mask=roi_mask,
-            background_bgr=optional_reference_bgr,
-        )
-        horus_metrics["fallback_used"] = True
-
-    red_map, color_mask = _build_scan_red_map(
-        image_bgr=image_bgr,
-        roi_mask=roi_mask,
-        config=config,
-        optional_reference_bgr=optional_reference_bgr,
-        percentile=percentile,
-    )
-
-    seed_binary = np.zeros((h, w), dtype=np.uint8)
-    if seed_mask is not None and seed_mask.size:
-        seed_binary = seed_mask.astype(np.uint8)
-        if seed_binary.max() <= 1:
-            seed_binary = (seed_binary > 0).astype(np.uint8) * 255
-    seed_binary = cv2.bitwise_and(seed_binary, roi_mask)
-
-    candidate = cv2.bitwise_or(color_mask, seed_binary)
-    candidate = cv2.bitwise_and(candidate, roi_mask)
-    candidate = cv2.morphologyEx(candidate, cv2.MORPH_OPEN, np.ones((3, 3), dtype=np.uint8), iterations=1)
-    candidate = cv2.morphologyEx(candidate, cv2.MORPH_CLOSE, np.ones((5, 5), dtype=np.uint8), iterations=1)
-
-    selected_mask = _remove_small_components(candidate, max(10, int(config.min_component_area // 3)))
-    if np.count_nonzero(selected_mask) == 0:
-        selected_mask = candidate.copy()
-    comp_info = {
-        "area": int(np.count_nonzero(selected_mask)),
-        "continuity": float(len(np.unique(np.where(selected_mask > 0)[0])) / max(1.0, float(h))),
-    }
-
-    response = _multiscale_ridge_response(red_map, sigmas=(1.0, 1.6, 2.2))
-    response = response * (selected_mask > 0).astype(np.float32)
-
     dp_points, dp_mask, dp_stats = _trace_curvilinear_path(
-        support_mask=selected_mask,
-        score_map=(0.62 * _normalize01(response)) + (0.38 * _normalize01(red_map)),
+        support_mask=diff_roi,
+        score_map=(0.7 * _normalize01(response)) + (0.3 * _normalize01(diff_source)),
         top_k=max(1, int(config.dp_top_k_per_bin)),
         max_step_px=max(2.0, float(config.dp_max_step_px)),
         gap_penalty=max(0.1, float(config.dp_gap_penalty)),
         smooth_penalty=max(0.0, float(config.dp_smooth_penalty)),
         min_points=max(8, int(config.dp_min_points)),
     )
-
-    points_uv, ridge_mask = _steger_subpixel_points(
-        source=red_map,
-        response=response,
-        support_mask=selected_mask,
-        offset_max=0.9,
-        response_percentile=72.0,
-        min_component_area=max(8, int(config.min_component_area // 3)),
-    )
-    dist_points, dist_mask = _distance_ridge_points(
-        support_mask=selected_mask,
-        response=response,
-        min_component_area=max(8, int(config.min_component_area // 3)),
-        response_percentile=65.0,
-    )
-    if dist_points.shape[0] > 0:
-        points_uv = _merge_points_uv(points_uv, dist_points, width=w, height=h)
-        ridge_mask = cv2.bitwise_or(ridge_mask, dist_mask)
     if dp_points.shape[0] > 0:
         points_uv = _merge_points_uv(points_uv, dp_points, width=w, height=h)
         ridge_mask = cv2.bitwise_or(ridge_mask, dp_mask)
 
-    if points_uv.shape[0] < 8:
-        points = _centerline_from_component(
-            selected_mask=selected_mask,
-            intensity_map=red_map,
-            jump_threshold_px=float(config.jump_threshold_px),
-            smooth_window=int(config.smooth_window),
-        )
-        if points:
-            points_uv = np.asarray(points, dtype=np.float32).reshape(-1, 2)
-            ridge_mask = np.zeros((h, w), dtype=np.uint8)
-            coords = np.round(points_uv).astype(np.int32)
-            coords[:, 0] = np.clip(coords[:, 0], 0, w - 1)
-            coords[:, 1] = np.clip(coords[:, 1], 0, h - 1)
-            ridge_mask[coords[:, 1], coords[:, 0]] = 255
+    center_cfg = default_centerline_config()
+    center_cfg["max_jump_per_row"] = max(4.0, float(config.jump_threshold_px))
+    center_cfg["tracking_penalty"] = 0.18
+    center_cfg["max_gap_interpolate"] = max(4, int(round(max(1, int(config.smooth_window)) * 2)))
+    center_cfg["band_half_width"] = max(1, min(4, int(round(max(1.0, float(config.line_keep_distance) * 0.5)))))
+    center_points_raw, center_mask, band_mask, center_metrics = centerline_from_roi(
+        image_bgr=image_bgr,
+        roi_mask=diff_roi,
+        config=center_cfg,
+        likelihood_map=diff_source,
+    )
+    center_points = (
+        np.asarray([[float(p["x"]), float(p["y"])] for p in center_points_raw], dtype=np.float32)
+        if center_points_raw
+        else np.empty((0, 2), dtype=np.float32)
+    )
+    if center_points.shape[0] > 0:
+        points_uv = _merge_points_uv(points_uv, center_points, width=w, height=h)
+        ridge_mask = cv2.bitwise_or(ridge_mask, center_mask)
 
     points_uv, ridge_mask, component_stats = _filter_curvilinear_components(
         points_uv=points_uv,
@@ -350,127 +293,74 @@ def extract_stripe_points(
         min_area=max(6, int(config.min_component_area // 10)),
         min_span_px=max(6, int(config.line_keep_distance * 2)),
     )
-    points_profile, profile_mask, profile_stats = _filter_points_by_center_profile(
+    reduced_points = _reduce_points_to_polyline(
         points_uv=points_uv,
-        image_bgr=image_bgr,
-        roi_mask=roi_mask,
-        search_px=max(2, int(round(config.line_band_half_width))),
-        side_red_margin=max(4.0, float(config.red_dom_margin) * 0.75),
-        center_v_percentile=68.0,
-        center_tint_min=0.0,
-        strong_red_dom=max(10.0, float(config.red_dom_floor) * 0.4),
-    )
-    if points_profile.shape[0] >= max(8, int(config.min_component_area // 10)):
-        points_uv = points_profile
-        ridge_mask = profile_mask
-        profile_stats["used"] = True
-    else:
-        profile_stats["used"] = False
-
-    # Final reduction: keep curvilinear centerline points (not dense pixel cloud).
-    center_points = _reduce_points_to_polyline(
-        points_uv=points_uv,
-        score_map=(0.58 * _normalize01(response)) + (0.42 * _normalize01(red_map)),
+        score_map=(0.65 * _normalize01(response)) + (0.35 * _normalize01(diff_source)),
         jump_threshold_px=float(config.jump_threshold_px),
         smooth_window=int(config.smooth_window),
     )
-    centerline_used = False
-    if len(center_points) >= max(8, int(config.min_component_area // 10)):
-        points_uv = np.asarray(center_points, dtype=np.float32).reshape(-1, 2)
+    if len(reduced_points) >= max(8, int(config.min_component_area // 10)):
+        points_uv = np.asarray(reduced_points, dtype=np.float32).reshape(-1, 2)
         ridge_mask = np.zeros((h, w), dtype=np.uint8)
         coords = np.round(points_uv).astype(np.int32)
         coords[:, 0] = np.clip(coords[:, 0], 0, w - 1)
         coords[:, 1] = np.clip(coords[:, 1], 0, h - 1)
         ridge_mask[coords[:, 1], coords[:, 0]] = 255
-        centerline_used = True
-    elif points_uv.shape[0] > 0:
-        # Hard fallback: downsample dense points to one representative per row/column bin.
-        pts_round = np.round(points_uv).astype(np.int32)
-        pts_round[:, 0] = np.clip(pts_round[:, 0], 0, w - 1)
-        pts_round[:, 1] = np.clip(pts_round[:, 1], 0, h - 1)
-        span_x = int(np.max(pts_round[:, 0]) - np.min(pts_round[:, 0]) + 1)
-        span_y = int(np.max(pts_round[:, 1]) - np.min(pts_round[:, 1]) + 1)
-        row_mode = span_y >= span_x
-        compact: list[tuple[float, float]] = []
-        if row_mode:
-            for y in sorted(set(int(v) for v in pts_round[:, 1])):
-                xs = pts_round[pts_round[:, 1] == y, 0]
-                if xs.size == 0:
-                    continue
-                compact.append((float(np.median(xs.astype(np.float32))), float(y)))
-        else:
-            for x in sorted(set(int(v) for v in pts_round[:, 0])):
-                ys = pts_round[pts_round[:, 0] == x, 1]
-                if ys.size == 0:
-                    continue
-                compact.append((float(x), float(np.median(ys.astype(np.float32)))))
-        if len(compact) >= 8:
-            points_uv = np.asarray(compact, dtype=np.float32)
-            ridge_mask = np.zeros((h, w), dtype=np.uint8)
-            coords = np.round(points_uv).astype(np.int32)
-            coords[:, 0] = np.clip(coords[:, 0], 0, w - 1)
-            coords[:, 1] = np.clip(coords[:, 1], 0, h - 1)
-            ridge_mask[coords[:, 1], coords[:, 0]] = 255
-            centerline_used = True
 
-    mask = np.zeros((h, w), dtype=np.uint8)
+    final_mask = np.zeros((h, w), dtype=np.uint8)
     if points_uv.shape[0] > 0:
         coords = np.round(points_uv).astype(np.int32)
         coords[:, 0] = np.clip(coords[:, 0], 0, w - 1)
         coords[:, 1] = np.clip(coords[:, 1], 0, h - 1)
-        mask[coords[:, 1], coords[:, 0]] = 255
-        mask = cv2.dilate(mask, np.ones((3, 3), dtype=np.uint8), iterations=1)
-        mask = cv2.bitwise_or(mask, ridge_mask)
-        mask = cv2.bitwise_and(mask, roi_mask)
+        keep = diff_roi[coords[:, 1], coords[:, 0]] > 0
+        points_uv = points_uv[keep]
+        coords = coords[keep]
+        if coords.size > 0:
+            final_mask[coords[:, 1], coords[:, 0]] = 255
+            final_mask = cv2.dilate(final_mask, np.ones((3, 3), dtype=np.uint8), iterations=1)
+            final_mask = cv2.bitwise_and(final_mask, diff_roi)
 
-    overlay = image_bgr.copy()
+    overlay = diff_debug["overlay"].copy()
+    if np.count_nonzero(band_mask) > 0:
+        overlay[band_mask > 0] = (255, 220, 0)
     for x, y in points_uv[:: max(1, max(1, points_uv.shape[0]) // 350)]:
         cv2.circle(overlay, (int(round(float(x))), int(round(float(y)))), 1, (0, 255, 0), -1)
-    if roi_mask is not None:
-        contours, _ = cv2.findContours(roi_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-        cv2.drawContours(overlay, contours, -1, (0, 180, 255), 1)
 
     success_min = max(8, int(config.min_component_area // 10))
     metrics: dict[str, Any] = {
         "success": bool(points_uv.shape[0] >= success_min),
         "mode": mode,
+        "reason": "" if points_uv.shape[0] >= success_min else "difference ROI centerline too short",
         "num_points": int(points_uv.shape[0]),
-        "threshold_value": float(horus_metrics.get("threshold_value", 0.0)),
-        "component_area": int(comp_info.get("area", 0) if isinstance(comp_info, dict) else np.count_nonzero(selected_mask)),
-        "continuity": float(comp_info.get("continuity", 0.0) if isinstance(comp_info, dict) else horus_metrics.get("row_coverage", 0.0)),
-        "roi_ratio": float(horus_metrics.get("roi_ratio", 0.0)),
-        "refinement": "curvilinear_ridge",
-        "seed_points": int(seed_points.shape[0]),
-        "candidate_pixels": int(np.count_nonzero(candidate)),
-        "selected_pixels": int(np.count_nonzero(selected_mask)),
-        "ridge_pixels": int(np.count_nonzero(ridge_mask)),
         "success_min_points": int(success_min),
+        "refinement": "difference_roi_plus_steger_centerline",
+        "difference_threshold": float(diff_debug["threshold"]),
+        "candidate_pixels": int(np.count_nonzero(diff_debug["candidate"])),
+        "roi_pixels": int(np.count_nonzero(diff_roi)),
+        "ridge_pixels": int(np.count_nonzero(ridge_mask)),
+        "mask_pixels": int(np.count_nonzero(final_mask)),
         "line_components_total": int(component_stats.get("total_components", 0)),
         "line_components_kept": int(component_stats.get("kept_components", 0)),
         "dp_trace_points": int(dp_points.shape[0]),
         "dp_axis": str(dp_stats.get("axis", "-")),
         "dp_bins_used": int(dp_stats.get("bins_used", 0)),
-        "profile_filter_used": bool(profile_stats.get("used", False)),
-        "profile_candidates": int(profile_stats.get("candidates", 0)),
-        "profile_kept": int(profile_stats.get("kept", 0)),
-        "profile_center_v_thr": float(profile_stats.get("center_v_threshold", 0.0)),
-        "centerline_points": int(len(center_points)),
-        "centerline_used": bool(centerline_used),
-        "line_detection_primary": False,
-        "line_detection_primary_reason": primary_reason,
+        "centerline_points": int(center_points.shape[0]),
+        "rows_processed": int(center_metrics.get("rows_processed", 0)),
+        "valid_points": int(center_metrics.get("valid_points", int(points_uv.shape[0]))),
+        "gaps_filled": int(center_metrics.get("gaps_filled", 0)),
     }
-    if "fallback_used" in horus_metrics:
-        metrics["fallback_used"] = bool(horus_metrics.get("fallback_used"))
-
     debug = {
-        "mask_raw": candidate,
-        "mask_clean": selected_mask,
+        "mask_raw": diff_debug["candidate"],
+        "mask_clean": diff_roi,
         "selected": ridge_mask,
         "response": (np.clip(response, 0.0, 1.0) * 255.0).astype(np.uint8),
-        "mask": mask,
+        "mask": final_mask,
         "overlay": overlay,
-        "seed": seed_binary,
+        "seed": center_mask if np.count_nonzero(center_mask) > 0 else diff_debug["candidate"],
         "roi": roi_mask,
+        "intensity_difference": diff_debug["difference_gray"],
+        "difference_binary": diff_debug["candidate"],
+        "difference_roi": diff_roi,
     }
     return points_uv.astype(np.float32), debug, metrics
 
@@ -497,6 +387,141 @@ def _write_stripe_stage_images(
     removed_path = removed_dir / f"{base_name}.png"
     cv2.imwrite(str(stripe_path), stripe_only)
     cv2.imwrite(str(removed_path), removed)
+
+
+def _compute_intensity_difference_roi(
+    *,
+    image_bgr: np.ndarray,
+    roi_mask: np.ndarray,
+    config: StripeExtractionConfig,
+    reference_bgr: Optional[np.ndarray],
+) -> dict[str, Any]:
+    h, w = image_bgr.shape[:2]
+    if reference_bgr is None or reference_bgr.shape != image_bgr.shape:
+        zeros = np.zeros((h, w), dtype=np.uint8)
+        return {
+            "difference_float": np.zeros((h, w), dtype=np.float32),
+            "difference_gray": zeros,
+            "candidate": zeros,
+            "difference_roi": zeros,
+            "threshold": 0.0,
+            "overlay": image_bgr.copy(),
+        }
+
+    on_f = image_bgr.astype(np.float32)
+    off_f = reference_bgr.astype(np.float32)
+    b_on, g_on, r_on = cv2.split(on_f)
+    b_off, g_off, r_off = cv2.split(off_f)
+
+    red_gain = np.maximum(r_on - r_off, 0.0)
+    green_gain = np.maximum(g_on - g_off, 0.0)
+    blue_gain = np.maximum(b_on - b_off, 0.0)
+    gray_gain = np.maximum(cv2.cvtColor(image_bgr, cv2.COLOR_BGR2GRAY).astype(np.float32) - cv2.cvtColor(reference_bgr, cv2.COLOR_BGR2GRAY).astype(np.float32), 0.0)
+    value_gain = np.maximum(
+        cv2.cvtColor(image_bgr, cv2.COLOR_BGR2HSV)[:, :, 2].astype(np.float32)
+        - cv2.cvtColor(reference_bgr, cv2.COLOR_BGR2HSV)[:, :, 2].astype(np.float32),
+        0.0,
+    )
+    red_dom = np.maximum(red_gain - np.maximum(green_gain, blue_gain), 0.0)
+    diff_mix = (0.55 * red_dom) + (0.25 * red_gain) + (0.12 * gray_gain) + (0.08 * value_gain)
+    diff_mix = cv2.GaussianBlur(diff_mix.astype(np.float32), (0, 0), 1.1)
+    diff_mix = diff_mix * (roi_mask > 0).astype(np.float32)
+
+    roi_values = diff_mix[roi_mask > 0]
+    if roi_values.size == 0 or float(np.max(roi_values)) <= 0.0:
+        zeros = np.zeros((h, w), dtype=np.uint8)
+        return {
+            "difference_float": diff_mix,
+            "difference_gray": zeros,
+            "candidate": zeros,
+            "difference_roi": zeros,
+            "threshold": 0.0,
+            "overlay": image_bgr.copy(),
+        }
+
+    percentile = float(np.clip(config.intensity_percentile, 82.0, 99.8))
+    thr = float(np.percentile(roi_values, percentile))
+    thr = max(float(config.dual_red_diff_min), thr * float(np.clip(config.threshold_scale, 0.55, 1.35)))
+    red_ratio = red_gain / np.maximum(np.maximum(green_gain, blue_gain), 1.0)
+    candidate = (
+        (diff_mix >= thr)
+        & (red_gain >= max(6.0, float(config.dual_red_diff_min) * 0.7))
+        & (red_ratio >= max(1.01, 1.0 + float(config.dual_ratio_min)))
+        & (roi_mask > 0)
+    ).astype(np.uint8) * 255
+    candidate = cv2.morphologyEx(candidate, cv2.MORPH_OPEN, np.ones((3, 3), dtype=np.uint8), iterations=1)
+    candidate = cv2.morphologyEx(candidate, cv2.MORPH_CLOSE, np.ones((5, 5), dtype=np.uint8), iterations=1)
+    candidate = cv2.dilate(candidate, np.ones((3, 3), dtype=np.uint8), iterations=max(1, int(config.seed_dilate_px // 2)))
+    diff_roi = _select_difference_roi_components(candidate, diff_mix, max(12, int(config.min_component_area // 3)))
+    diff_gray = cv2.normalize(diff_mix, None, 0, 255, cv2.NORM_MINMAX).astype(np.uint8)
+    overlay = image_bgr.copy()
+    contours, _ = cv2.findContours(diff_roi, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    if contours:
+        cv2.drawContours(overlay, contours, -1, (0, 255, 255), 1)
+    tint = overlay.copy()
+    tint[diff_roi > 0] = (0, 140, 255)
+    overlay = cv2.addWeighted(overlay, 0.84, tint, 0.16, 0.0)
+    return {
+        "difference_float": diff_mix.astype(np.float32),
+        "difference_gray": diff_gray,
+        "candidate": candidate,
+        "difference_roi": diff_roi,
+        "threshold": float(thr),
+        "overlay": overlay,
+    }
+
+
+def _select_difference_roi_components(mask: np.ndarray, score_map: np.ndarray, min_area: int) -> np.ndarray:
+    labels_count, labels, stats, _ = cv2.connectedComponentsWithStats(mask, connectivity=8)
+    if labels_count <= 1:
+        return mask.astype(np.uint8)
+    scored: list[tuple[int, float]] = []
+    for label in range(1, labels_count):
+        area = int(stats[label, cv2.CC_STAT_AREA])
+        if area < max(1, int(min_area)):
+            continue
+        ys, xs = np.where(labels == label)
+        if xs.size == 0:
+            continue
+        span_x = int(xs.max() - xs.min() + 1)
+        span_y = int(ys.max() - ys.min() + 1)
+        major = max(span_x, span_y)
+        minor = max(1, min(span_x, span_y))
+        elongation = float(major) / float(minor)
+        continuity = max(len(np.unique(xs)) / float(max(1, span_x)), len(np.unique(ys)) / float(max(1, span_y)))
+        energy = float(score_map[labels == label].sum())
+        score = energy + (1.8 * area) + (24.0 * continuity) + (18.0 * max(0.0, elongation - 1.0))
+        scored.append((label, score))
+    if not scored:
+        return np.zeros_like(mask, dtype=np.uint8)
+    scored.sort(key=lambda item: item[1], reverse=True)
+    keep = np.zeros_like(mask, dtype=np.uint8)
+    best_score = scored[0][1]
+    keep_floor = max(10.0, 0.35 * best_score)
+    kept = 0
+    for label, score in scored:
+        if score < keep_floor:
+            continue
+        keep[labels == label] = 255
+        kept += 1
+        if kept >= 3:
+            break
+    keep = cv2.morphologyEx(keep, cv2.MORPH_CLOSE, np.ones((5, 5), dtype=np.uint8), iterations=1)
+    return keep
+
+
+def _write_intensity_difference_images(base_dir: Path, base_name: str, debug: dict[str, np.ndarray]) -> None:
+    base_dir.mkdir(parents=True, exist_ok=True)
+    mapping = {
+        "difference": debug.get("intensity_difference"),
+        "candidate": debug.get("difference_binary"),
+        "roi": debug.get("difference_roi"),
+        "overlay": debug.get("overlay"),
+    }
+    for suffix, image in mapping.items():
+        if not isinstance(image, np.ndarray) or image.size == 0:
+            continue
+        cv2.imwrite(str(base_dir / f"{base_name}_{suffix}.png"), image)
 
 
 def _resolve_worker_count(total_frames: int, requested: int) -> int:
@@ -532,6 +557,7 @@ def _process_scan_frame(
     stripe_cache_dir: Path,
     stripe_stage_dir: Path,
     removed_stage_dir: Path,
+    intensity_difference_dir: Path,
     debug_dir: Optional[Path],
 ) -> dict[str, Any]:
     frame_index = int(frame_entry.get("frame_index", idx - 1))
@@ -555,6 +581,7 @@ def _process_scan_frame(
         }
 
     points_uv, debug, metrics = extract_stripe_points(on_img, extraction_cfg, off_img)
+    _write_intensity_difference_images(intensity_difference_dir, on_path.stem, debug)
     if options.save_stripe_debug:
         mask = debug.get("mask")
         _write_stripe_stage_images(
@@ -569,6 +596,7 @@ def _process_scan_frame(
         relaxed.threshold_scale = max(0.55, extraction_cfg.threshold_scale * 0.75)
         relaxed.min_component_area = max(20, int(extraction_cfg.min_component_area * 0.5))
         points_uv, debug, metrics = extract_stripe_points(on_img, relaxed, off_img)
+        _write_intensity_difference_images(intensity_difference_dir, on_path.stem, debug)
         metrics["fallback_used"] = True
         metrics["fallback_threshold_scale"] = relaxed.threshold_scale
         metrics["fallback_min_component_area"] = relaxed.min_component_area
@@ -706,9 +734,11 @@ def generate_point_cloud(
     stage_root = scan_json_path.parent / "output"
     stripe_stage_dir = stage_root / "Laser_strip_Images"
     removed_stage_dir = stage_root / "Removed_Laser_strips_Images"
+    intensity_difference_dir = stage_root / "intensity_difference"
     stage_root.mkdir(parents=True, exist_ok=True)
     stripe_stage_dir.mkdir(parents=True, exist_ok=True)
     removed_stage_dir.mkdir(parents=True, exist_ok=True)
+    intensity_difference_dir.mkdir(parents=True, exist_ok=True)
     if temp_dir.exists():
         shutil.rmtree(temp_dir, ignore_errors=True)
     outputs_dir = temp_dir
@@ -744,6 +774,7 @@ def generate_point_cloud(
                 stripe_cache_dir=stripe_cache_dir,
                 stripe_stage_dir=stripe_stage_dir,
                 removed_stage_dir=removed_stage_dir,
+                intensity_difference_dir=intensity_difference_dir,
                 debug_dir=debug_dir if options.save_stripe_debug else None,
             )
             ordered_results.append(result)
@@ -773,6 +804,7 @@ def generate_point_cloud(
                 stripe_cache_dir=stripe_cache_dir,
                 stripe_stage_dir=stripe_stage_dir,
                 removed_stage_dir=removed_stage_dir,
+                intensity_difference_dir=intensity_difference_dir,
                 debug_dir=debug_dir if options.save_stripe_debug else None,
             )
             pending[fut] = frame_idx

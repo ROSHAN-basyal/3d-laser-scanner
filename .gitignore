@@ -6,7 +6,7 @@ Thumbs.db
 *.tmp
 *.temp
 *.log
-
+yay/
 # Local tooling and SDK downloads
 .tooling/
 

@@ -5,6 +5,7 @@ import shutil
 import sys
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from dataclasses import dataclass
 from pathlib import Path
@@ -3553,116 +3554,156 @@ class LaserScannerWindow(QMainWindow):
         images_dir = self.scan_session_dir / "images"
         images_dir.mkdir(parents=True, exist_ok=True)
         fmt = self.image_format_combo.currentText().lower().strip() or "jpg"
+        ref_dir = images_dir / "reference"
+        if cfg.capture_laser_off_reference:
+            ref_dir.mkdir(parents=True, exist_ok=True)
+
+        def _write_image(path: Path, image: np.ndarray) -> None:
+            if not cv2.imwrite(str(path), image):
+                raise RuntimeError(str(path))
+
+        pending_writes: list[tuple[Any, str]] = []
+
+        def _drain_writes(wait_all: bool = False) -> Optional[str]:
+            nonlocal pending_writes
+            remaining: list[tuple[Any, str]] = []
+            for future, label in pending_writes:
+                if wait_all or future.done():
+                    try:
+                        future.result()
+                    except Exception as exc:  # noqa: BLE001
+                        return f"{label}: {exc}"
+                else:
+                    remaining.append((future, label))
+            pending_writes = remaining
+            return None
+
         if message_cb:
             message_cb("Scan started")
         try:
-            for i in range(total):
-                if self.scan_abort_event.is_set() or (cancel_token is not None and cancel_token.is_cancelled):
-                    return {
-                        "success": False,
-                        "message": "Scan aborted.",
-                        "frames": frame_entries,
-                        "started_ms": start_ms,
-                        "ended_ms": int(time.time() * 1000),
-                    }
-
-                if i > 0:
-                    self.esp.set_dir(cfg.direction)
-                    step_res = self.esp.step(cfg.step_per_capture, cfg.pulse_us, cfg.settle_ms)
-                    if not step_res.success:
+            with ThreadPoolExecutor(max_workers=1, thread_name_prefix="scan-write") as write_pool:
+                for i in range(total):
+                    if self.scan_abort_event.is_set() or (cancel_token is not None and cancel_token.is_cancelled):
                         return {
                             "success": False,
-                            "message": step_res.message,
+                            "message": "Scan aborted.",
                             "frames": frame_entries,
                             "started_ms": start_ms,
                             "ended_ms": int(time.time() * 1000),
                         }
 
-                off_frame_oriented = None
-                off_rel_name = ""
-                if cfg.capture_laser_off_reference:
-                    ok_off, off_frame, off_msg = self._capture_frame_raw_retry(retries=3, backoff_sec=0.2)
-                    if not ok_off or off_frame is None:
+                    if i > 0:
+                        self.esp.set_dir(cfg.direction)
+                        step_res = self.esp.step(cfg.step_per_capture, cfg.pulse_us, cfg.settle_ms)
+                        if not step_res.success:
+                            return {
+                                "success": False,
+                                "message": step_res.message,
+                                "frames": frame_entries,
+                                "started_ms": start_ms,
+                                "ended_ms": int(time.time() * 1000),
+                            }
+
+                    off_frame_oriented = None
+                    off_rel_name = ""
+                    if cfg.capture_laser_off_reference:
+                        ok_off, off_frame, off_msg = self._capture_frame_raw_retry(retries=3, backoff_sec=0.2)
+                        if not ok_off or off_frame is None:
+                            return {
+                                "success": False,
+                                "message": f"Laser-off reference capture failed: {off_msg}",
+                                "frames": frame_entries,
+                                "started_ms": start_ms,
+                                "ended_ms": int(time.time() * 1000),
+                            }
+                        off_frame_oriented = self._oriented(off_frame)
+
+                    laser_on = self.esp.lasers(mask, True)
+                    if not laser_on.success:
                         return {
                             "success": False,
-                            "message": f"Laser-off reference capture failed: {off_msg}",
+                            "message": laser_on.message,
                             "frames": frame_entries,
                             "started_ms": start_ms,
                             "ended_ms": int(time.time() * 1000),
                         }
-                    off_frame_oriented = self._oriented(off_frame)
 
-                laser_on = self.esp.lasers(mask, True)
-                if not laser_on.success:
-                    return {
-                        "success": False,
-                        "message": laser_on.message,
-                        "frames": frame_entries,
-                        "started_ms": start_ms,
-                        "ended_ms": int(time.time() * 1000),
-                    }
-
-                ok, frame, msg = self._capture_frame_raw_retry(retries=3, backoff_sec=0.25)
-                self.esp.lasers(mask, False)
-                if not ok or frame is None:
-                    return {
-                        "success": False,
-                        "message": msg,
-                        "frames": frame_entries,
-                        "started_ms": start_ms,
-                        "ended_ms": int(time.time() * 1000),
-                    }
-
-                on_name = f"frame_{i:06d}.{fmt}"
-                on_path = images_dir / on_name
-                if not cv2.imwrite(str(on_path), self._oriented(frame)):
-                    return {
-                        "success": False,
-                        "message": f"Failed to save scan frame: {on_path}",
-                        "frames": frame_entries,
-                        "started_ms": start_ms,
-                        "ended_ms": int(time.time() * 1000),
-                    }
-                if off_frame_oriented is not None:
-                    ref_dir = images_dir / "reference"
-                    ref_dir.mkdir(parents=True, exist_ok=True)
-                    off_name = f"frame_{i:06d}_off.{fmt}"
-                    off_path = ref_dir / off_name
-                    if not cv2.imwrite(str(off_path), off_frame_oriented):
+                    ok, frame, msg = self._capture_frame_raw_retry(retries=3, backoff_sec=0.25)
+                    self.esp.lasers(mask, False)
+                    if not ok or frame is None:
                         return {
                             "success": False,
-                            "message": f"Failed to save laser-off reference frame: {off_path}",
+                            "message": msg,
                             "frames": frame_entries,
                             "started_ms": start_ms,
                             "ended_ms": int(time.time() * 1000),
                         }
-                    off_rel_name = str(Path("reference") / off_name).replace("\\", "/")
 
-                angle_deg = float(i) * cfg.deg_per_frame
-                frame_entries.append(
-                    {
-                        "frame_index": int(i),
-                        "filename": on_name,
-                        "laser_on_filename": on_name,
-                        "laser_off_filename": off_rel_name,
-                        "angle_deg": float(angle_deg),
-                        "timestamp_ms": int(time.time() * 1000),
+                    on_name = f"frame_{i:06d}.{fmt}"
+                    on_path = images_dir / on_name
+                    on_frame_oriented = self._oriented(frame)
+                    pending_writes.append(
+                        (
+                            write_pool.submit(_write_image, on_path, on_frame_oriented),
+                            "Failed to save scan frame",
+                        )
+                    )
+                    if off_frame_oriented is not None:
+                        off_name = f"frame_{i:06d}_off.{fmt}"
+                        off_path = ref_dir / off_name
+                        pending_writes.append(
+                            (
+                                write_pool.submit(_write_image, off_path, off_frame_oriented),
+                                "Failed to save laser-off reference frame",
+                            )
+                        )
+                        off_rel_name = str(Path("reference") / off_name).replace("\\", "/")
+
+                    write_error = _drain_writes(wait_all=False)
+                    if write_error:
+                        return {
+                            "success": False,
+                            "message": write_error,
+                            "frames": frame_entries,
+                            "started_ms": start_ms,
+                            "ended_ms": int(time.time() * 1000),
+                        }
+
+                    angle_deg = float(i) * cfg.deg_per_frame
+                    frame_entries.append(
+                        {
+                            "frame_index": int(i),
+                            "filename": on_name,
+                            "laser_on_filename": on_name,
+                            "laser_off_filename": off_rel_name,
+                            "angle_deg": float(angle_deg),
+                            "timestamp_ms": int(time.time() * 1000),
+                        }
+                    )
+                    pct = int(round(((i + 1) / max(1, total)) * 100.0))
+                    if progress_cb:
+                        progress_cb({"pct": pct, "step": i + 1, "total": total})
+                    if message_cb:
+                        message_cb(f"Captured {on_name} @ {angle_deg:.4f} deg")
+
+                write_error = _drain_writes(wait_all=True)
+                if write_error:
+                    return {
+                        "success": False,
+                        "message": write_error,
+                        "frames": frame_entries,
+                        "started_ms": start_ms,
+                        "ended_ms": int(time.time() * 1000),
                     }
-                )
-                pct = int(round(((i + 1) / max(1, total)) * 100.0))
-                if progress_cb:
-                    progress_cb({"pct": pct, "step": i + 1, "total": total})
-                if message_cb:
-                    message_cb(f"Captured {on_name} @ {angle_deg:.4f} deg")
 
-            self.esp.buzz(180)
-            return {
-                "success": True,
-                "message": "3D scan complete.",
-                "frames": frame_entries,
-                "started_ms": start_ms,
-                "ended_ms": int(time.time() * 1000),
-            }
+                self.esp.buzz(180)
+                return {
+                    "success": True,
+                    "message": "3D scan complete.",
+                    "frames": frame_entries,
+                    "started_ms": start_ms,
+                    "ended_ms": int(time.time() * 1000),
+                }
         finally:
             try:
                 self.esp.lasers(3, False)
