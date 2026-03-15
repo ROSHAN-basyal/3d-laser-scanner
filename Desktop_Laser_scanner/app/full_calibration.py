@@ -267,37 +267,47 @@ class FullCalibrationManager:
         return OperationResult(False, "Nothing to abort.")
 
     def capture_camera_frame(self, frame: np.ndarray) -> CaptureResult:
-        if self.state != CalibrationState.CAPTURE_CAMERA:
-            return CaptureResult(False, "Camera capture phase is not active.", phase="camera")
-        if self.camera_images_dir is None or self.camera_annotated_dir is None:
-            return CaptureResult(False, "Calibration session not initialized.", phase="camera")
-        try:
-            self._check_pending_write_errors()
-        except Exception as exc:  # noqa: BLE001
-            return CaptureResult(False, f"Background calibration write failed: {exc}", phase="camera")
-
-        filename = f"camera_{self._camera_index:04d}.png"
-        self._camera_index += 1
-        image_path = self.camera_images_dir / filename
-
         found, corners, annotated = self._detect_checkerboard(frame, (self.inner_cols, self.inner_rows))
         accepted = False
         note = "INVALID checkerboard"
-        if found and corners is not None:
-            accepted = True
-            note = "VALID checkerboard"
-            self._camera_valid.append(
-                {
-                    "filename": filename,
-                    "corners": corners,
-                    "object_points": self._build_object_points(self.inner_cols, self.inner_rows, self.square_size_mm),
-                    "image_size": (int(frame.shape[1]), int(frame.shape[0])),
-                }
-            )
-        else:
-            self._camera_invalid += 1
+        image_path: Optional[Path] = None
+        annotated_path: Optional[Path] = None
+        object_points = self._build_object_points(self.inner_cols, self.inner_rows, self.square_size_mm)
 
-        annotated_path = self.camera_annotated_dir / f"{Path(filename).stem}_annotated.png"
+        with self._lock:
+            if self.state != CalibrationState.CAPTURE_CAMERA:
+                return CaptureResult(False, "Camera capture phase is not active.", phase="camera")
+            if self.camera_images_dir is None or self.camera_annotated_dir is None:
+                return CaptureResult(False, "Calibration session not initialized.", phase="camera")
+            try:
+                self._check_pending_write_errors()
+            except Exception as exc:  # noqa: BLE001
+                return CaptureResult(False, f"Background calibration write failed: {exc}", phase="camera")
+
+            filename = f"camera_{self._camera_index:04d}.png"
+            self._camera_index += 1
+            image_path = self.camera_images_dir / filename
+            annotated_path = self.camera_annotated_dir / f"{Path(filename).stem}_annotated.png"
+
+            if found and corners is not None:
+                accepted = True
+                note = "VALID checkerboard"
+                self._camera_valid.append(
+                    {
+                        "filename": filename,
+                        "corners": corners,
+                        "object_points": object_points,
+                        "image_size": (int(frame.shape[1]), int(frame.shape[0])),
+                    }
+                )
+            else:
+                self._camera_invalid += 1
+
+            if self.camera_valid_count >= self.camera_target:
+                self.state = CalibrationState.RUN_CAMERA_CAL
+
+        if found and corners is not None:
+            pass
         cv2.putText(
             annotated,
             note,
@@ -308,22 +318,20 @@ class FullCalibrationManager:
             2,
             cv2.LINE_AA,
         )
-        self._log_detection("camera", filename, accepted, note)
-
-        if accepted:
-            self._submit_capture_write(
-                self._persist_capture_assets,
-                image_path,
-                frame.copy(),
-                annotated_path,
-                annotated.copy(),
-            )
-        else:
-            image_path = None
-            annotated_path = None
-
-        if self.camera_valid_count >= self.camera_target:
-            self.state = CalibrationState.RUN_CAMERA_CAL
+        with self._lock:
+            filename = image_path.name if image_path is not None else f"camera_{max(0, self._camera_index - 1):04d}.png"
+            self._log_detection("camera", filename, accepted, note)
+            if accepted and image_path is not None and annotated_path is not None:
+                self._submit_capture_write(
+                    self._persist_capture_assets,
+                    image_path,
+                    frame.copy(),
+                    annotated_path,
+                    annotated.copy(),
+                )
+            else:
+                image_path = None
+                annotated_path = None
 
         return CaptureResult(True, note, accepted, "camera", image_path, annotated_path)
 
@@ -375,45 +383,51 @@ class FullCalibrationManager:
         return OperationResult(True, f"Camera calibration complete (mean reproj {mean_error:.4f}px).")
 
     def capture_laser_frame(self, frame: np.ndarray) -> CaptureResult:
-        if self.state != CalibrationState.CAPTURE_LASER:
-            return CaptureResult(False, "Laser capture phase is not active.", phase="laser")
-        if self.laser_images_dir is None or self.laser_annotated_dir is None:
-            return CaptureResult(False, "Calibration session not initialized.", phase="laser")
-        try:
-            self._check_pending_write_errors()
-        except Exception as exc:  # noqa: BLE001
-            return CaptureResult(False, f"Background calibration write failed: {exc}", phase="laser")
-
-        filename = f"laser_{self._laser_index:04d}.png"
-        self._laser_index += 1
-        image_path = self.laser_images_dir / filename
-
         found, corners, annotated = self._detect_checkerboard(frame, (self.inner_cols, self.inner_rows))
         stripe_points, stripe_mask, overlay = self._extract_laser_stripe_points_robust(frame, corners if found else None)
         accepted = bool(found and corners is not None and stripe_points is not None and len(stripe_points) > 20)
+        image_path: Optional[Path] = None
+        annotated_path: Optional[Path] = None
 
-        if accepted:
-            self._laser_valid.append(
-                {
-                    "filename": filename,
-                    "corners": corners,
-                    "stripe_pixels": stripe_points,
-                }
-            )
-            note = f"VALID checkerboard + stripe ({len(stripe_points)} points)"
-        else:
-            self._laser_invalid += 1
-            if not found or corners is None:
-                note = "INVALID checkerboard"
-            elif stripe_points is None or len(stripe_points) <= 20:
-                note = "INVALID laser stripe"
+        with self._lock:
+            if self.state != CalibrationState.CAPTURE_LASER:
+                return CaptureResult(False, "Laser capture phase is not active.", phase="laser")
+            if self.laser_images_dir is None or self.laser_annotated_dir is None:
+                return CaptureResult(False, "Calibration session not initialized.", phase="laser")
+            try:
+                self._check_pending_write_errors()
+            except Exception as exc:  # noqa: BLE001
+                return CaptureResult(False, f"Background calibration write failed: {exc}", phase="laser")
+
+            filename = f"laser_{self._laser_index:04d}.png"
+            self._laser_index += 1
+            image_path = self.laser_images_dir / filename
+            annotated_path = self.laser_annotated_dir / f"{Path(filename).stem}_annotated.png"
+
+            if accepted:
+                self._laser_valid.append(
+                    {
+                        "filename": filename,
+                        "corners": corners,
+                        "stripe_pixels": stripe_points,
+                    }
+                )
+                note = f"VALID checkerboard + stripe ({len(stripe_points)} points)"
             else:
-                note = "INVALID"
+                self._laser_invalid += 1
+                if not found or corners is None:
+                    note = "INVALID checkerboard"
+                elif stripe_points is None or len(stripe_points) <= 20:
+                    note = "INVALID laser stripe"
+                else:
+                    note = "INVALID"
+
+            if self.laser_valid_count >= self.laser_target:
+                self.state = CalibrationState.RUN_LASER_CAL
 
         if stripe_points:
             for x, y in stripe_points[:: max(1, len(stripe_points) // 150)]:
                 cv2.circle(annotated, (int(x), int(y)), 1, (0, 255, 255), -1)
-        annotated_path = self.laser_annotated_dir / f"{Path(filename).stem}_annotated.png"
         cv2.putText(
             annotated,
             note,
@@ -424,25 +438,23 @@ class FullCalibrationManager:
             2,
             cv2.LINE_AA,
         )
-        self._log_detection("laser", filename, accepted, note)
-
-        if accepted:
-            self._submit_capture_write(
-                self._persist_laser_capture_assets,
-                image_path,
-                frame.copy(),
-                annotated_path,
-                annotated.copy(),
-                Path(filename).stem,
-                stripe_mask.copy() if stripe_mask is not None else None,
-                overlay.copy() if overlay is not None else None,
-            )
-        else:
-            image_path = None
-            annotated_path = None
-
-        if self.laser_valid_count >= self.laser_target:
-            self.state = CalibrationState.RUN_LASER_CAL
+        with self._lock:
+            filename = image_path.name if image_path is not None else f"laser_{max(0, self._laser_index - 1):04d}.png"
+            self._log_detection("laser", filename, accepted, note)
+            if accepted and image_path is not None and annotated_path is not None:
+                self._submit_capture_write(
+                    self._persist_laser_capture_assets,
+                    image_path,
+                    frame.copy(),
+                    annotated_path,
+                    annotated.copy(),
+                    Path(filename).stem,
+                    stripe_mask.copy() if stripe_mask is not None else None,
+                    overlay.copy() if overlay is not None else None,
+                )
+            else:
+                image_path = None
+                annotated_path = None
 
         return CaptureResult(True, note, accepted, "laser", image_path, annotated_path)
 
@@ -497,28 +509,33 @@ class FullCalibrationManager:
         return OperationResult(True, f"Laser plane calibration complete (RMS {residual_rms:.5f}).")
 
     def capture_axis_frame(self, frame: np.ndarray) -> CaptureResult:
-        if self.state != CalibrationState.CAPTURE_AXIS:
-            return CaptureResult(False, "Axis capture phase is not active.", phase="axis")
-        if self.axis_images_dir is None or self.axis_annotated_dir is None:
-            return CaptureResult(False, "Calibration session not initialized.", phase="axis")
-        try:
-            self._check_pending_write_errors()
-        except Exception as exc:  # noqa: BLE001
-            return CaptureResult(False, f"Background calibration write failed: {exc}", phase="axis")
-
-        filename = f"axis_{self._axis_index:04d}.png"
-        self._axis_index += 1
-        image_path = self.axis_images_dir / filename
-
         found, corners, annotated = self._detect_checkerboard(frame, (self.inner_cols, self.inner_rows))
         accepted = bool(found and corners is not None)
         note = "VALID checkerboard" if accepted else "INVALID checkerboard"
-        if accepted:
-            self._axis_valid.append({"filename": filename, "corners": corners})
-        else:
-            self._axis_invalid += 1
+        image_path: Optional[Path] = None
+        annotated_path: Optional[Path] = None
+        with self._lock:
+            if self.state != CalibrationState.CAPTURE_AXIS:
+                return CaptureResult(False, "Axis capture phase is not active.", phase="axis")
+            if self.axis_images_dir is None or self.axis_annotated_dir is None:
+                return CaptureResult(False, "Calibration session not initialized.", phase="axis")
+            try:
+                self._check_pending_write_errors()
+            except Exception as exc:  # noqa: BLE001
+                return CaptureResult(False, f"Background calibration write failed: {exc}", phase="axis")
 
-        annotated_path = self.axis_annotated_dir / f"{Path(filename).stem}_annotated.png"
+            filename = f"axis_{self._axis_index:04d}.png"
+            self._axis_index += 1
+            image_path = self.axis_images_dir / filename
+            annotated_path = self.axis_annotated_dir / f"{Path(filename).stem}_annotated.png"
+            if accepted:
+                self._axis_valid.append({"filename": filename, "corners": corners})
+            else:
+                self._axis_invalid += 1
+
+            if self.axis_valid_count >= self.axis_target:
+                self.state = CalibrationState.RUN_AXIS_CAL
+
         cv2.putText(
             annotated,
             note,
@@ -529,22 +546,20 @@ class FullCalibrationManager:
             2,
             cv2.LINE_AA,
         )
-        self._log_detection("axis", filename, accepted, note)
-
-        if accepted:
-            self._submit_capture_write(
-                self._persist_capture_assets,
-                image_path,
-                frame.copy(),
-                annotated_path,
-                annotated.copy(),
-            )
-        else:
-            image_path = None
-            annotated_path = None
-
-        if self.axis_valid_count >= self.axis_target:
-            self.state = CalibrationState.RUN_AXIS_CAL
+        with self._lock:
+            filename = image_path.name if image_path is not None else f"axis_{max(0, self._axis_index - 1):04d}.png"
+            self._log_detection("axis", filename, accepted, note)
+            if accepted and image_path is not None and annotated_path is not None:
+                self._submit_capture_write(
+                    self._persist_capture_assets,
+                    image_path,
+                    frame.copy(),
+                    annotated_path,
+                    annotated.copy(),
+                )
+            else:
+                image_path = None
+                annotated_path = None
 
         return CaptureResult(True, note, accepted, "axis", image_path, annotated_path)
 
@@ -1053,15 +1068,20 @@ class FullCalibrationManager:
         gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
         gray = cv2.equalizeHist(gray)
         gray = cv2.GaussianBlur(gray, (3, 3), 0)
-        if hasattr(cv2, "findChessboardCornersSB"):
-            flags = cv2.CALIB_CB_EXHAUSTIVE | cv2.CALIB_CB_ACCURACY | cv2.CALIB_CB_NORMALIZE_IMAGE
-            found, corners = cv2.findChessboardCornersSB(gray, pattern_size, flags)
-        else:
-            flags = cv2.CALIB_CB_ADAPTIVE_THRESH | cv2.CALIB_CB_NORMALIZE_IMAGE
-            found, corners = cv2.findChessboardCorners(gray, pattern_size, flags)
-            if found and corners is not None:
-                criteria = (cv2.TERM_CRITERIA_EPS + cv2.TERM_CRITERIA_MAX_ITER, 30, 0.001)
-                cv2.cornerSubPix(gray, corners, (11, 11), (-1, -1), criteria)
+        criteria = (cv2.TERM_CRITERIA_EPS + cv2.TERM_CRITERIA_MAX_ITER, 30, 0.001)
+        found = False
+        corners = None
+
+        classic_fast_flags = cv2.CALIB_CB_ADAPTIVE_THRESH | cv2.CALIB_CB_NORMALIZE_IMAGE | cv2.CALIB_CB_FAST_CHECK
+        found, corners = cv2.findChessboardCorners(gray, pattern_size, classic_fast_flags)
+        if not found or corners is None:
+            classic_flags = cv2.CALIB_CB_ADAPTIVE_THRESH | cv2.CALIB_CB_NORMALIZE_IMAGE
+            found, corners = cv2.findChessboardCorners(gray, pattern_size, classic_flags)
+        if found and corners is not None:
+            cv2.cornerSubPix(gray, corners, (11, 11), (-1, -1), criteria)
+        elif hasattr(cv2, "findChessboardCornersSB"):
+            sb_flags = cv2.CALIB_CB_NORMALIZE_IMAGE
+            found, corners = cv2.findChessboardCornersSB(gray, pattern_size, sb_flags)
         annotated = frame.copy()
         if found and corners is not None:
             cv2.drawChessboardCorners(annotated, pattern_size, corners, True)

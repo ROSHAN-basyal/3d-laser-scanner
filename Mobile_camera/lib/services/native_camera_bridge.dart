@@ -55,26 +55,16 @@ class NativeCameraBridge {
     await _channel.invokeMethod<dynamic>('autoFocusOnce');
   }
 
-  Future<Map<String, dynamic>> setFocusLocked(bool enabled) async {
-    final Map<dynamic, dynamic>? raw = await _channel.invokeMethod<Map<dynamic, dynamic>>(
-      'setFocusLocked',
-      <String, dynamic>{'enabled': enabled},
-    );
+  Future<Map<String, dynamic>> captureOpticsProfile() async {
+    final Map<dynamic, dynamic>? raw = await _channel
+        .invokeMethod<Map<dynamic, dynamic>>('captureOpticsProfile');
     return _toStringMap(raw);
   }
 
-  Future<Map<String, dynamic>> setExposureLocked(bool enabled) async {
+  Future<Map<String, dynamic>> applyOpticsProfile(Map<String, dynamic> profile) async {
     final Map<dynamic, dynamic>? raw = await _channel.invokeMethod<Map<dynamic, dynamic>>(
-      'setExposureLocked',
-      <String, dynamic>{'enabled': enabled},
-    );
-    return _toStringMap(raw);
-  }
-
-  Future<Map<String, dynamic>> setWhiteBalanceLocked(bool enabled) async {
-    final Map<dynamic, dynamic>? raw = await _channel.invokeMethod<Map<dynamic, dynamic>>(
-      'setWhiteBalanceLocked',
-      <String, dynamic>{'enabled': enabled},
+      'applyOpticsProfile',
+      profile,
     );
     return _toStringMap(raw);
   }

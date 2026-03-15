@@ -71,19 +71,11 @@ class MainActivity : FlutterFragmentActivity() {
                 onError = { message -> result.error("focus", message, null) },
             )
 
-            "setFocusLocked" -> {
-                val enabled = call.argument<Boolean>("enabled") == true
-                result.success(nativeCameraController.setFocusLocked(enabled))
-            }
+            "captureOpticsProfile" -> result.success(nativeCameraController.captureOpticsProfile())
 
-            "setExposureLocked" -> {
-                val enabled = call.argument<Boolean>("enabled") == true
-                result.success(nativeCameraController.setExposureLocked(enabled))
-            }
-
-            "setWhiteBalanceLocked" -> {
-                val enabled = call.argument<Boolean>("enabled") == true
-                result.success(nativeCameraController.setWhiteBalanceLocked(enabled))
+            "applyOpticsProfile" -> {
+                val profile = call.arguments<Map<String, Any?>>() ?: emptyMap()
+                result.success(nativeCameraController.applyOpticsProfile(profile))
             }
 
             "getFocusStatus" -> result.success(nativeCameraController.getFocusStatus())

@@ -496,41 +496,15 @@ class CalibrationManager:
                 cv2.cornerSubPix(gray, corners, (11, 11), (-1, -1), criteria)
         if not found or corners is None:
             return False, None
-        if hasattr(cv2, "cornerSubPix"):
-            criteria = (
-                cv2.TERM_CRITERIA_EPS + cv2.TERM_CRITERIA_MAX_ITER,
-                30,
-                0.001,
-            )
-            try:
-                cv2.cornerSubPix(gray, corners, (11, 11), (-1, -1), criteria)
-            except cv2.error:
-                pass
+        # cornerSubPix already applied above for the classic path;
+        # findChessboardCornersSB does sub-pixel refinement internally.
         return True, corners
 
     @staticmethod
     def _infer_detected_pattern(gray: np.ndarray, expected_cols: int, expected_rows: int) -> Optional[tuple[int, int]]:
-        candidates: list[tuple[int, int]] = []
-        for cols in range(3, 13):
-            for rows in range(3, 10):
-                if cols == expected_cols and rows == expected_rows:
-                    continue
-                candidates.append((cols, rows))
-
-        best: Optional[tuple[int, int]] = None
-        best_score = -1
-        for cols, rows in candidates:
-            pattern = (cols, rows)
-            if hasattr(cv2, "findChessboardCornersSB"):
-                found, _ = cv2.findChessboardCornersSB(gray, pattern, cv2.CALIB_CB_NORMALIZE_IMAGE)
-            else:
-                found, _ = cv2.findChessboardCorners(gray, pattern, cv2.CALIB_CB_NORMALIZE_IMAGE)
-            if found:
-                score = cols * rows
-                if score > best_score:
-                    best = (cols, rows)
-                    best_score = score
-        return best
+        # Disabled: brute-force search over ~70 pattern sizes was extremely slow
+        # (5-15s per invalid frame) and only provided a diagnostic message.
+        return None
 
     @staticmethod
     def _draw_label(image: np.ndarray, text: str, origin: tuple[int, int], ok: bool) -> None:

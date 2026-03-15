@@ -4,7 +4,7 @@ import 'dart:ui';
 
 import 'package:camera/camera.dart';
 import 'package:flutter/foundation.dart';
-import 'package:image/image.dart' as img;
+// image/image.dart import removed — dimensions now parsed from JPEG header.
 import 'package:path_provider/path_provider.dart';
 
 import '../models/status.dart';
@@ -97,18 +97,14 @@ class CameraPresetSnapshot {
   const CameraPresetSnapshot({
     required this.zoom,
     required this.focusLocked,
-    required this.exposureLocked,
     required this.exposureOffset,
-    required this.whiteBalanceLocked,
     required this.captureQuality,
     required this.timestampMs,
   });
 
   final double zoom;
   final bool focusLocked;
-  final bool exposureLocked;
   final double exposureOffset;
-  final bool whiteBalanceLocked;
   final int captureQuality;
   final int timestampMs;
 }
@@ -123,14 +119,10 @@ class CameraControllerService extends ChangeNotifier {
   bool _previewActive = false;
   bool _captureInProgress = false;
   bool _focusSupported = true;
-  bool _exposureSupported = false;
-  bool _whiteBalanceSupported = false;
   bool _zoomSupported = false;
   bool _permissionGranted = false;
 
   FocusMode _focusMode = FocusMode.auto;
-  ExposureMode _exposureMode = ExposureMode.auto;
-  bool _whiteBalanceLocked = false;
   String _focusState = 'unknown';
   bool _focusSettled = false;
   double? _focusDistance;
@@ -179,8 +171,6 @@ class CameraControllerService extends ChangeNotifier {
   bool get previewActive => _previewActive;
   bool get captureInProgress => _captureInProgress;
   bool get focusSupported => _focusSupported;
-  bool get exposureSupported => _exposureSupported;
-  bool get whiteBalanceSupported => _whiteBalanceSupported;
   bool get zoomSupported => _zoomSupported;
   bool get focusLocked => _focusMode == FocusMode.locked;
   String get focusState => _focusState;
@@ -188,8 +178,6 @@ class CameraControllerService extends ChangeNotifier {
   double? get focusDistance => _focusDistance;
   bool get focusLockedRequested => _focusLockedRequested;
   bool get focusLockedConfirmed => _focusLockedConfirmed;
-  bool get exposureLocked => _exposureMode == ExposureMode.locked;
-  bool get whiteBalanceLocked => _whiteBalanceLocked;
   double get minExposureOffset => _minExposureOffset;
   double get maxExposureOffset => _maxExposureOffset;
   double get exposureOffset => _exposureOffset;
@@ -281,8 +269,6 @@ class CameraControllerService extends ChangeNotifier {
     _previewActive = false;
     _captureInProgress = false;
     _focusMode = FocusMode.auto;
-    _exposureMode = ExposureMode.auto;
-    _whiteBalanceLocked = false;
     _latestPreviewTimestampMs = 0;
     _latestPreviewWidth = 0;
     _latestPreviewHeight = 0;
@@ -341,35 +327,22 @@ class CameraControllerService extends ChangeNotifier {
     }
   }
 
-  Future<bool> setFocusLocked(bool lock) async {
+  Future<Map<String, dynamic>> captureOpticsProfile() async {
     if (!_cameraInitialized) {
-      return false;
+      return <String, dynamic>{'ok': false, 'message': 'Camera is not initialized.'};
     }
-    try {
-      final Map<String, dynamic> result = await _native.setFocusLocked(lock);
-      final bool ok = result['ok'] == true;
-      await _refreshNativeStatus();
-      _focusMode = lock ? FocusMode.locked : FocusMode.auto;
-      notifyListeners();
-      return ok;
-    } catch (_) {
-      return false;
-    }
+    final Map<String, dynamic> result = await _native.captureOpticsProfile();
+    await _refreshNativeStatus();
+    return result;
   }
 
-  Future<bool> setExposureLocked(bool lock) async {
+  Future<Map<String, dynamic>> applyOpticsProfile(Map<String, dynamic> profile) async {
     if (!_cameraInitialized) {
-      return false;
+      return <String, dynamic>{'ok': false, 'message': 'Camera is not initialized.'};
     }
-    try {
-      final Map<String, dynamic> result = await _native.setExposureLocked(lock);
-      final bool ok = result['ok'] == true;
-      _exposureMode = lock ? ExposureMode.locked : ExposureMode.auto;
-      notifyListeners();
-      return ok;
-    } catch (_) {
-      return false;
-    }
+    final Map<String, dynamic> result = await _native.applyOpticsProfile(profile);
+    await _refreshNativeStatus();
+    return result;
   }
 
   Future<void> setExposureOffset(double value) async {
@@ -378,21 +351,6 @@ class CameraControllerService extends ChangeNotifier {
     throw StateError(
       'Exposure offset control is not wired in this native CameraX bridge yet.',
     );
-  }
-
-  Future<bool> setWhiteBalanceLocked(bool lock) async {
-    if (!_cameraInitialized) {
-      return false;
-    }
-    try {
-      final Map<String, dynamic> result = await _native.setWhiteBalanceLocked(lock);
-      final bool ok = result['ok'] == true;
-      _whiteBalanceLocked = lock && ok;
-      notifyListeners();
-      return ok;
-    } catch (_) {
-      return false;
-    }
   }
 
   Future<void> applyLaserScanPreset() async {
@@ -423,9 +381,7 @@ class CameraControllerService extends ChangeNotifier {
     return CameraPresetSnapshot(
       zoom: _currentZoom,
       focusLocked: focusLocked,
-      exposureLocked: exposureLocked,
       exposureOffset: _exposureOffset,
-      whiteBalanceLocked: _whiteBalanceLocked,
       captureQuality: _captureJpegQuality,
       timestampMs: timestampMs ?? DateTime.now().millisecondsSinceEpoch,
     );
@@ -473,9 +429,9 @@ class CameraControllerService extends ChangeNotifier {
     notifyListeners();
     try {
       final Uint8List bytes = await _native.captureJpegBytes();
-      final img.Image? decoded = img.decodeJpg(bytes);
-      final int width = decoded?.width ?? _latestPreviewWidth;
-      final int height = decoded?.height ?? _latestPreviewHeight;
+      final List<int>? dims = _jpegDimensions(bytes);
+      final int width = dims?[0] ?? _latestPreviewWidth;
+      final int height = dims?[1] ?? _latestPreviewHeight;
       final int timestamp = DateTime.now().millisecondsSinceEpoch;
       final int captureId = ++_lastCaptureId;
       _lastCaptureTimestampMs = timestamp;
@@ -506,9 +462,9 @@ class CameraControllerService extends ChangeNotifier {
       throw StateError('Camera is not initialized.');
     }
     final Uint8List bytes = await _native.getPreviewJpegBytes();
-    final img.Image? decoded = img.decodeJpg(bytes);
-    _latestPreviewWidth = decoded?.width ?? _latestPreviewWidth;
-    _latestPreviewHeight = decoded?.height ?? _latestPreviewHeight;
+    final List<int>? dims = _jpegDimensions(bytes);
+    _latestPreviewWidth = dims?[0] ?? _latestPreviewWidth;
+    _latestPreviewHeight = dims?[1] ?? _latestPreviewHeight;
     _latestPreviewTimestampMs = DateTime.now().millisecondsSinceEpoch;
     return PreviewFrameResult(
       jpegBytes: bytes,
@@ -538,17 +494,17 @@ class CameraControllerService extends ChangeNotifier {
         lockedRequested: _focusLockedRequested,
       ),
       exposure: ExposureStatus(
-        mode: _exposureMode.name,
-        locked: _exposureMode == ExposureMode.locked,
+        mode: 'auto',
+        locked: false,
         offset: _exposureOffset,
         minOffset: _minExposureOffset,
         maxOffset: _maxExposureOffset,
-        supported: _exposureSupported,
+        supported: false,
       ),
       whiteBalance: WhiteBalanceStatus(
-        locked: _whiteBalanceLocked,
-        supported: _whiteBalanceSupported,
-        mode: _whiteBalanceLocked ? 'locked' : 'auto',
+        locked: false,
+        supported: false,
+        mode: 'auto',
       ),
       resolution: ResolutionStatus(
         width: _latestPreviewWidth,
@@ -584,9 +540,9 @@ class CameraControllerService extends ChangeNotifier {
           : CameraPresetStatus(
               zoom: _storedPreset!.zoom,
               focusLocked: _storedPreset!.focusLocked,
-              exposureLocked: _storedPreset!.exposureLocked,
+              exposureLocked: false,
               exposureOffset: _storedPreset!.exposureOffset,
-              whiteBalanceLocked: _storedPreset!.whiteBalanceLocked,
+              whiteBalanceLocked: false,
               captureQuality: _storedPreset!.captureQuality,
               timestampMs: _storedPreset!.timestampMs,
             ),
@@ -616,8 +572,6 @@ class CameraControllerService extends ChangeNotifier {
     try {
       final Map<String, dynamic> data = await _native.getFocusStatus();
       _focusSupported = data['focusSupported'] == true;
-      _exposureSupported = data['exposureSupported'] == true;
-      _whiteBalanceSupported = data['whiteBalanceSupported'] == true;
       _focusLockedRequested = data['focusLockedRequested'] == true;
       _focusLockedConfirmed = data['focusLockedConfirmed'] == true;
       final bool locked = data['focusLocked'] == true;
@@ -626,12 +580,6 @@ class CameraControllerService extends ChangeNotifier {
       _focusSettled = data['focusSettled'] == true;
       final dynamic distance = data['focusDistance'];
       _focusDistance = distance is num ? distance.toDouble() : null;
-      if (data.containsKey('exposureLocked')) {
-        _exposureMode = data['exposureLocked'] == true ? ExposureMode.locked : ExposureMode.auto;
-      }
-      if (data.containsKey('whiteBalanceLocked')) {
-        _whiteBalanceLocked = data['whiteBalanceLocked'] == true;
-      }
       notifyListeners();
     } catch (_) {
       // Ignore polling failures.
@@ -641,10 +589,10 @@ class CameraControllerService extends ChangeNotifier {
   Future<void> _refreshPreviewStats() async {
     try {
       final Uint8List bytes = await _native.getPreviewJpegBytes();
-      final img.Image? decoded = img.decodeJpg(bytes);
-      if (decoded != null) {
-        _latestPreviewWidth = decoded.width;
-        _latestPreviewHeight = decoded.height;
+      final List<int>? dims = _jpegDimensions(bytes);
+      if (dims != null) {
+        _latestPreviewWidth = dims[0];
+        _latestPreviewHeight = dims[1];
       }
     } catch (_) {
       // Ignore: preview may not be ready on first frame.
@@ -674,6 +622,37 @@ class CameraControllerService extends ChangeNotifier {
     final File out = File(filePath);
     await out.writeAsBytes(bytes, flush: true);
     return filePath;
+  }
+
+  /// Parse JPEG width and height from JPEG SOF markers without full decode.
+  /// Returns [width, height] or null if parsing fails.
+  static List<int>? _jpegDimensions(Uint8List data) {
+    if (data.length < 4 || data[0] != 0xFF || data[1] != 0xD8) {
+      return null; // Not a JPEG.
+    }
+    int offset = 2;
+    while (offset + 4 < data.length) {
+      if (data[offset] != 0xFF) {
+        return null; // Corrupt marker.
+      }
+      final int marker = data[offset + 1];
+      // SOF markers: 0xC0..0xCF except 0xC4 (DHT), 0xC8, 0xCC (DAC)
+      if (marker >= 0xC0 && marker <= 0xCF && marker != 0xC4 && marker != 0xC8 && marker != 0xCC) {
+        if (offset + 9 > data.length) {
+          return null;
+        }
+        final int height = (data[offset + 5] << 8) | data[offset + 6];
+        final int width = (data[offset + 7] << 8) | data[offset + 8];
+        if (width > 0 && height > 0) {
+          return <int>[width, height];
+        }
+        return null;
+      }
+      // Skip this marker segment.
+      final int segmentLength = (data[offset + 2] << 8) | data[offset + 3];
+      offset += 2 + segmentLength;
+    }
+    return null;
   }
 
   String _joinPath(String left, String right) {

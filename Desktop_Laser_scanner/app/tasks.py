@@ -4,6 +4,7 @@ import threading
 import traceback
 from concurrent.futures import ProcessPoolExecutor
 from dataclasses import dataclass
+from multiprocessing import get_context
 from typing import Any, Callable, Optional
 
 from PySide6.QtCore import QObject, QRunnable, QThreadPool, QTimer, Signal
@@ -108,9 +109,12 @@ class IoWorker(QRunnable):
 class TaskManager(QObject):
     def __init__(self, parent: Optional[QObject] = None) -> None:
         super().__init__(parent)
+        cpu_count = os.cpu_count() or 4
         self._io_pool = QThreadPool(self)
-        self._io_pool.setMaxThreadCount(max(4, QThreadPool.globalInstance().maxThreadCount()))
-        self._cpu_pool = ProcessPoolExecutor(max_workers=max(1, (os.cpu_count() or 2) - 1))
+        self._io_pool.setMaxThreadCount(max(4, min(12, cpu_count + 2)))
+        self._io_pool.setExpiryTimeout(-1)
+        self._cpu_pool: Optional[ProcessPoolExecutor] = None
+        self._cpu_workers = max(1, cpu_count - 1)
         self._io_tasks: dict[str, TaskHandle] = {}
         self._cpu_tasks: dict[str, TaskHandle] = {}
         self._cpu_futures: dict[str, Any] = {}
@@ -135,6 +139,14 @@ class TaskManager(QObject):
             return False
         handle.token.cancel()
         return True
+
+    def _ensure_cpu_pool(self) -> ProcessPoolExecutor:
+        if self._cpu_pool is None:
+            kwargs: dict[str, Any] = {"max_workers": self._cpu_workers}
+            if os.name == "posix":
+                kwargs["mp_context"] = get_context("fork")
+            self._cpu_pool = ProcessPoolExecutor(**kwargs)
+        return self._cpu_pool
 
     def submit_io(
         self,
@@ -219,7 +231,7 @@ class TaskManager(QObject):
         signals = WorkerSignals()
         handle = TaskHandle(key=key, token=token, signals=signals)
         self._cpu_tasks[key] = handle
-        future = self._cpu_pool.submit(fn, *(args or ()), **(kwargs or {}))
+        future = self._ensure_cpu_pool().submit(fn, *(args or ()), **(kwargs or {}))
         self._cpu_futures[key] = future
 
         timer = QTimer(self)
@@ -273,5 +285,6 @@ class TaskManager(QObject):
             handle.token.cancel()
         for timer in list(self._cpu_timers.values()):
             timer.stop()
-        self._cpu_pool.shutdown(wait=False, cancel_futures=True)
+        if self._cpu_pool is not None:
+            self._cpu_pool.shutdown(wait=False, cancel_futures=True)
         self._io_pool.waitForDone(3000)

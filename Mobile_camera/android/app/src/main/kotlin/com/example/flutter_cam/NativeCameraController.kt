@@ -1,12 +1,19 @@
 package com.example.flutter_cam
 
 import android.content.Context
+import android.hardware.camera2.CameraCaptureSession
+import android.hardware.camera2.CameraCharacteristics
 import android.graphics.ImageFormat
 import android.graphics.Rect
 import android.graphics.YuvImage
+import android.hardware.camera2.CaptureRequest
+import android.hardware.camera2.CaptureResult
+import android.hardware.camera2.TotalCaptureResult
 import android.view.View
 import android.view.ViewGroup
 import android.widget.FrameLayout
+import androidx.camera.camera2.interop.Camera2CameraInfo
+import androidx.camera.camera2.interop.Camera2Interop
 import androidx.camera.core.Camera
 import androidx.camera.core.CameraSelector
 import androidx.camera.core.FocusMeteringAction
@@ -27,6 +34,7 @@ import java.io.ByteArrayOutputStream
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.TimeoutException
 
 class NativeCameraController(
     private val context: Context,
@@ -84,10 +92,10 @@ class NativeCameraController(
     private var focusDistance: Double? = null
 
     @Volatile
-    private var exposureLocked = false
+    private var lockedFocusDistance: Float? = null
 
     @Volatile
-    private var whiteBalanceLocked = false
+    private var minimumFocusDistance: Float? = null
 
     @Volatile
     private var lastPreviewUpdateMs = 0L
@@ -123,8 +131,8 @@ class NativeCameraController(
         focusLockedConfirmed = false
         focusSettled = false
         focusState = "stopped"
-        exposureLocked = false
-        whiteBalanceLocked = false
+        lockedFocusDistance = null
+        minimumFocusDistance = null
     }
 
     fun dispose() {
@@ -286,9 +294,19 @@ class NativeCameraController(
         }
         focusState = "focusing"
         focusSettled = false
-        val future = currentCamera.cameraControl.startFocusAndMetering(
-            FocusMeteringAction.Builder(meteringPoint).build(),
-        )
+        val future = try {
+            currentCamera.cameraControl.startFocusAndMetering(
+                FocusMeteringAction.Builder(meteringPoint).build(),
+            )
+        } catch (exc: IllegalArgumentException) {
+            // Some devices do not support explicit AF metering points through CameraX.
+            // Fall back to the current continuous-AF preview state and allow focus lock
+            // to freeze that state instead of failing the whole lock workflow.
+            focusState = "focused"
+            focusSettled = true
+            onSuccess()
+            return
+        }
         completeFuture(
             future = future,
             onSuccess = {
@@ -305,36 +323,122 @@ class NativeCameraController(
     }
 
     fun setFocusLocked(enabled: Boolean): Map<String, Any?> {
+        if (!cameraStarted) {
+            return mapOf("ok" to false, "focusLocked" to false, "message" to "Camera is not started.")
+        }
+        if (enabled) {
+            val minFocus = minimumFocusDistance ?: 0f
+            val candidateDistance = (focusDistance?.toFloat() ?: lockedFocusDistance ?: 0f).coerceIn(0f, maxOf(minFocus, 0f))
+            if (minFocus <= 0f && candidateDistance <= 0f) {
+                return mapOf(
+                    "ok" to false,
+                    "focusLocked" to false,
+                    "message" to "Manual focus lock is not supported on this camera.",
+                )
+            }
+            lockedFocusDistance = candidateDistance
+        } else {
+            lockedFocusDistance = null
+        }
         focusLockedRequested = enabled
         focusLockedConfirmed = false
+        focusState = if (enabled) "locked" else "auto"
         if (!enabled) {
-            focusState = "auto"
             focusSettled = false
-            return mapOf("ok" to true, "focusLocked" to false)
+        }
+        return try {
+            camera?.cameraControl?.cancelFocusAndMetering()
+            bindUseCases()
+            focusLockedConfirmed = enabled == (lockedFocusDistance != null)
+            mapOf(
+                "ok" to true,
+                "focusLocked" to enabled,
+                "focusDistance" to focusDistance,
+                "message" to if (enabled) {
+                    "Focus lock applied at ${"%.4f".format(lockedFocusDistance ?: 0f)} diopters."
+                } else {
+                    "Focus returned to auto."
+                },
+            )
+        } catch (exc: Exception) {
+            focusLockedRequested = false
+            focusLockedConfirmed = false
+            lockedFocusDistance = null
+            focusState = "focus_lock_failed"
+            mapOf(
+                "ok" to false,
+                "focusLocked" to false,
+                "message" to (exc.message ?: exc.javaClass.simpleName),
+            )
+        }
+    }
+
+    fun captureOpticsProfile(): Map<String, Any?> {
+        if (!cameraStarted) {
+            return mapOf("ok" to false, "message" to "Camera is not started.")
+        }
+        val minFocus = minimumFocusDistance ?: 0f
+        val currentDistance = (focusDistance?.toFloat() ?: lockedFocusDistance)
+        val manualSupported = minFocus > 0f
+        if (manualSupported && currentDistance != null) {
+            lockedFocusDistance = currentDistance.coerceIn(0f, minFocus)
+            focusLockedRequested = true
+            focusLockedConfirmed = false
+            return try {
+                bindUseCases()
+                focusLockedConfirmed = true
+                focusState = "locked"
+                focusSettled = true
+                mapOf(
+                    "ok" to true,
+                    "manualFocusEnabled" to true,
+                    "manualFocusDistance" to lockedFocusDistance,
+                    "focusDistance" to focusDistance,
+                    "message" to "Optics profile captured from current focus state.",
+                )
+            } catch (exc: Exception) {
+                focusLockedRequested = false
+                focusLockedConfirmed = false
+                lockedFocusDistance = null
+                mapOf("ok" to false, "message" to (exc.message ?: exc.javaClass.simpleName))
+            }
         }
         return mapOf(
-            "ok" to false,
-            "focusLocked" to false,
-            "message" to "Native focus lock is not fully supported in this CameraX bridge yet.",
+            "ok" to true,
+            "manualFocusEnabled" to false,
+            "manualFocusDistance" to null,
+            "focusDistance" to focusDistance,
+            "message" to "Camera does not expose adjustable manual focus; profile captured without manual focus.",
         )
     }
 
-    fun setExposureLocked(enabled: Boolean): Map<String, Any?> {
-        exposureLocked = false
-        return mapOf(
-            "ok" to false,
-            "exposureLocked" to false,
-            "message" to "Exposure lock is not wired in this CameraX bridge yet.",
-        )
-    }
-
-    fun setWhiteBalanceLocked(enabled: Boolean): Map<String, Any?> {
-        whiteBalanceLocked = false
-        return mapOf(
-            "ok" to false,
-            "whiteBalanceLocked" to false,
-            "message" to "White balance lock is not wired in this CameraX bridge yet.",
-        )
+    fun applyOpticsProfile(profile: Map<String, Any?>): Map<String, Any?> {
+        if (!cameraStarted) {
+            return mapOf("ok" to false, "message" to "Camera is not started.")
+        }
+        val enableManual = profile["manualFocusEnabled"] == true
+        val requestedDistance = (profile["manualFocusDistance"] as? Number)?.toFloat()
+        val minFocus = minimumFocusDistance ?: 0f
+        if (enableManual && requestedDistance != null && minFocus > 0f) {
+            lockedFocusDistance = requestedDistance.coerceIn(0f, minFocus)
+            focusLockedRequested = true
+        } else {
+            lockedFocusDistance = null
+            focusLockedRequested = false
+        }
+        focusLockedConfirmed = false
+        return try {
+            bindUseCases()
+            focusLockedConfirmed = focusLockedRequested == (lockedFocusDistance != null)
+            mapOf(
+                "ok" to true,
+                "manualFocusEnabled" to focusLockedRequested,
+                "manualFocusDistance" to lockedFocusDistance,
+                "message" to if (focusLockedRequested) "Saved optics profile applied." else "Saved optics profile applied without manual focus.",
+            )
+        } catch (exc: Exception) {
+            mapOf("ok" to false, "message" to (exc.message ?: exc.javaClass.simpleName))
+        }
     }
 
     fun getFocusStatus(): Map<String, Any?> {
@@ -348,8 +452,6 @@ class NativeCameraController(
             "focusState" to focusState,
             "focusSettled" to focusSettled,
             "focusDistance" to focusDistance,
-            "exposureLocked" to exposureLocked,
-            "whiteBalanceLocked" to whiteBalanceLocked,
         )
     }
 
@@ -365,13 +467,56 @@ class NativeCameraController(
         val provider = cameraProvider ?: error("CameraProvider unavailable.")
         provider.unbindAll()
 
-        val preview = Preview.Builder().build()
-        val capture = ImageCapture.Builder()
+        val previewBuilder = Preview.Builder()
+        val captureBuilder = ImageCapture.Builder()
             .setCaptureMode(ImageCapture.CAPTURE_MODE_MINIMIZE_LATENCY)
-            .build()
-        val analysis = ImageAnalysis.Builder()
+        val analysisBuilder = ImageAnalysis.Builder()
             .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
-            .build()
+        val useManualFocus = focusLockedRequested && lockedFocusDistance != null
+        val afMode = if (useManualFocus) CaptureRequest.CONTROL_AF_MODE_OFF else CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE
+        Camera2Interop.Extender(previewBuilder).setCaptureRequestOption(CaptureRequest.CONTROL_AF_MODE, afMode)
+        Camera2Interop.Extender(captureBuilder).setCaptureRequestOption(CaptureRequest.CONTROL_AF_MODE, afMode)
+        Camera2Interop.Extender(analysisBuilder).setCaptureRequestOption(CaptureRequest.CONTROL_AF_MODE, afMode)
+        if (useManualFocus) {
+            val lockedDistance = lockedFocusDistance ?: 0f
+            Camera2Interop.Extender(previewBuilder).setCaptureRequestOption(CaptureRequest.LENS_FOCUS_DISTANCE, lockedDistance)
+            Camera2Interop.Extender(captureBuilder).setCaptureRequestOption(CaptureRequest.LENS_FOCUS_DISTANCE, lockedDistance)
+            Camera2Interop.Extender(analysisBuilder).setCaptureRequestOption(CaptureRequest.LENS_FOCUS_DISTANCE, lockedDistance)
+        }
+        val captureCallback = object : CameraCaptureSession.CaptureCallback() {
+            override fun onCaptureCompleted(
+                session: CameraCaptureSession,
+                request: CaptureRequest,
+                result: TotalCaptureResult,
+            ) {
+                val distance = result.get(CaptureResult.LENS_FOCUS_DISTANCE)
+                if (distance != null) {
+                    focusDistance = distance.toDouble()
+                    if (!focusLockedRequested) {
+                        lockedFocusDistance = distance
+                    }
+                }
+                val afState = result.get(CaptureResult.CONTROL_AF_STATE)
+                if (!focusLockedRequested) {
+                    focusState = when (afState) {
+                        CaptureResult.CONTROL_AF_STATE_ACTIVE_SCAN -> "focusing"
+                        CaptureResult.CONTROL_AF_STATE_FOCUSED_LOCKED,
+                        CaptureResult.CONTROL_AF_STATE_PASSIVE_FOCUSED -> "focused"
+                        CaptureResult.CONTROL_AF_STATE_NOT_FOCUSED_LOCKED,
+                        CaptureResult.CONTROL_AF_STATE_PASSIVE_UNFOCUSED -> "unfocused"
+                        else -> focusState
+                    }
+                    focusSettled = afState == CaptureResult.CONTROL_AF_STATE_FOCUSED_LOCKED ||
+                        afState == CaptureResult.CONTROL_AF_STATE_PASSIVE_FOCUSED
+                }
+            }
+        }
+        Camera2Interop.Extender(previewBuilder).setSessionCaptureCallback(captureCallback)
+        Camera2Interop.Extender(captureBuilder).setSessionCaptureCallback(captureCallback)
+
+        val preview = previewBuilder.build()
+        val capture = captureBuilder.build()
+        val analysis = analysisBuilder.build()
 
         analysis.setAnalyzer(cameraExecutor) { image ->
             analyzePreviewFrame(image)
@@ -391,8 +536,17 @@ class NativeCameraController(
         previewUseCase = preview
         imageCapture = capture
         imageAnalysis = analysis
-        focusState = "ready"
-        focusSettled = false
+        minimumFocusDistance =
+            Camera2CameraInfo.from(boundCamera.cameraInfo).getCameraCharacteristic(CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE)
+        if (useManualFocus) {
+            focusLockedConfirmed = true
+            focusState = "locked"
+            focusSettled = true
+        } else {
+            focusLockedConfirmed = false
+            focusState = "ready"
+            focusSettled = false
+        }
     }
 
     private fun analyzePreviewFrame(image: ImageProxy) {
@@ -468,7 +622,7 @@ class NativeCameraController(
         jpeg: ByteArray,
         quality: Int,
     ): ByteArray {
-        if (quality >= 100) {
+        if (quality >= 95) {
             return jpeg
         }
         val bitmap = android.graphics.BitmapFactory.decodeByteArray(jpeg, 0, jpeg.size) ?: return jpeg
@@ -482,17 +636,19 @@ class NativeCameraController(
         future: ListenableFuture<T>,
         onSuccess: (T?) -> Unit,
         onError: (String) -> Unit,
+        timeoutMs: Long = 3000L,
     ) {
-        future.addListener(
-            {
-                try {
-                    onSuccess(future.get())
-                } catch (exc: Exception) {
-                    onError(exc.message ?: exc.javaClass.simpleName)
-                }
-            },
-            mainExecutor,
-        )
+        cameraExecutor.execute {
+            try {
+                val value = future.get(timeoutMs, TimeUnit.MILLISECONDS)
+                mainExecutor.execute { onSuccess(value) }
+            } catch (exc: TimeoutException) {
+                future.cancel(true)
+                mainExecutor.execute { onError("Timed out waiting for camera operation.") }
+            } catch (exc: Exception) {
+                mainExecutor.execute { onError(exc.message ?: exc.javaClass.simpleName) }
+            }
+        }
     }
 }
 

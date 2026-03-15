@@ -274,43 +274,6 @@ class _CameraScreenState extends State<CameraScreen>
     }
   }
 
-  Future<void> _toggleFocusLock(bool value) async {
-    try {
-      final bool ok = await _cameraService.setFocusLocked(value);
-      _setMessage(
-        ok ? 'Focus ${value ? 'locked' : 'auto'}.' : 'Focus lock unsupported.',
-      );
-    } catch (error) {
-      _setMessage('Focus toggle failed: $error');
-    }
-  }
-
-  Future<void> _toggleExposureLock(bool value) async {
-    try {
-      final bool ok = await _cameraService.setExposureLocked(value);
-      _setMessage(
-        ok
-            ? 'Exposure ${value ? 'locked' : 'auto'}.'
-            : 'Exposure lock unsupported.',
-      );
-    } catch (error) {
-      _setMessage('Exposure toggle failed: $error');
-    }
-  }
-
-  Future<void> _toggleWhiteBalanceLock(bool value) async {
-    try {
-      final bool ok = await _cameraService.setWhiteBalanceLocked(value);
-      _setMessage(
-        ok
-            ? 'White balance ${value ? 'locked' : 'auto'}.'
-            : 'AWB lock is not exposed by the current Flutter camera plugin on this device.',
-      );
-    } catch (error) {
-      _setMessage('White balance toggle failed: $error');
-    }
-  }
-
   Future<void> _changeExposureOffset(double value) async {
     try {
       await _cameraService.setExposureOffset(value);
@@ -399,31 +362,27 @@ class _CameraScreenState extends State<CameraScreen>
         return _okResult('AF once executed.');
 
       case 'focus_lock': {
-        final bool lock = payload['enabled'] == true || payload['lock'] == true;
-        final bool ok = await _cameraService.setFocusLocked(lock);
-        return _okResult(
-          ok ? 'Focus ${lock ? 'locked' : 'auto'}.' : 'Focus lock unsupported.',
-        );
+        return <String, dynamic>{
+          'ok': false,
+          'message': 'Direct focus lock control has been removed. Use optics profile capture/apply.',
+          'status': _buildStatusJson(),
+        };
       }
 
-      case 'wb_lock': {
-        final bool lock = payload['enabled'] == true || payload['lock'] == true;
-        final bool ok = await _cameraService.setWhiteBalanceLocked(lock);
-        return _okResult(
-          ok
-              ? 'White balance ${lock ? 'locked' : 'auto'}.'
-              : 'White balance unsupported.',
-        );
+      case 'capture-optics-profile': {
+        final Map<String, dynamic> profile = await _cameraService.captureOpticsProfile();
+        return <String, dynamic>{
+          ...profile,
+          'status': _buildStatusJson(),
+        };
       }
 
-      case 'exposure_lock': {
-        final bool lock = payload['enabled'] == true || payload['lock'] == true;
-        final bool ok = await _cameraService.setExposureLocked(lock);
-        return _okResult(
-          ok
-              ? 'Exposure ${lock ? 'locked' : 'auto'}.'
-              : 'Exposure lock unsupported.',
-        );
+      case 'apply-optics-profile': {
+        final Map<String, dynamic> applied = await _cameraService.applyOpticsProfile(payload);
+        return <String, dynamic>{
+          ...applied,
+          'status': _buildStatusJson(),
+        };
       }
 
       case 'preset': {
@@ -433,19 +392,14 @@ class _CameraScreenState extends State<CameraScreen>
         } else {
           await _cameraService.applyCalibrationFovPreset();
         }
-        await _cameraService.setFocusLocked(true);
-        await _cameraService.setExposureLocked(true);
-        await _cameraService.setWhiteBalanceLocked(true);
         final preset = _cameraService.storeCurrentPreset();
         return <String, dynamic>{
           'ok': true,
-          'message': '$name preset applied and stored.',
+          'message': '$name preset applied.',
           'preset': <String, dynamic>{
             'zoom': preset.zoom,
             'focusLocked': preset.focusLocked,
-            'exposureLocked': preset.exposureLocked,
             'exposureOffset': preset.exposureOffset,
-            'whiteBalanceLocked': preset.whiteBalanceLocked,
             'captureQuality': preset.captureQuality,
             'timestampMs': preset.timestampMs,
           },
@@ -460,24 +414,15 @@ class _CameraScreenState extends State<CameraScreen>
           return _okResult('AF once executed.');
         }
         if (payload.containsKey('lock')) {
-          final bool lock = payload['lock'] == true;
-          final bool ok = await _cameraService.setFocusLocked(lock);
-          return _okResult(
-            ok ? 'Focus ${lock ? 'locked' : 'auto'}.' : 'Focus unsupported.',
-          );
+          return <String, dynamic>{
+            'ok': false,
+            'message': 'Direct focus lock control has been removed. Use optics profile capture/apply.',
+            'status': _buildStatusJson(),
+          };
         }
         throw ArgumentError('Invalid focus command payload.');
 
       case 'exposure':
-        if (payload.containsKey('lock')) {
-          final bool lock = payload['lock'] == true;
-          final bool ok = await _cameraService.setExposureLocked(lock);
-          return _okResult(
-            ok
-                ? 'Exposure ${lock ? 'locked' : 'auto'}.'
-                : 'Exposure lock unsupported.',
-          );
-        }
         if (payload.containsKey('offset')) {
           final num raw = payload['offset'] as num;
           await _cameraService.setExposureOffset(raw.toDouble());
@@ -486,18 +431,6 @@ class _CameraScreenState extends State<CameraScreen>
           );
         }
         throw ArgumentError('Invalid exposure command payload.');
-
-      case 'white-balance':
-        if (!payload.containsKey('lock')) {
-          throw ArgumentError('Missing white balance lock value.');
-        }
-        final bool lock = payload['lock'] == true;
-        final bool ok = await _cameraService.setWhiteBalanceLocked(lock);
-        return _okResult(
-          ok
-              ? 'White balance ${lock ? 'locked' : 'auto'}.'
-              : 'White balance unsupported.',
-        );
 
       case 'capture-quality':
         if (!payload.containsKey('quality')) {
@@ -555,15 +488,10 @@ class _CameraScreenState extends State<CameraScreen>
           }
         }
         if (payload.containsKey('focusLocked')) {
-          await _cameraService.setFocusLocked(payload['focusLocked'] == true);
+          // Legacy key ignored; optics profiles now own focus freezing.
         }
-        if (payload.containsKey('exposureLocked')) {
-          await _cameraService.setExposureLocked(payload['exposureLocked'] == true);
-        }
-        if (payload.containsKey('whiteBalanceLocked')) {
-          await _cameraService.setWhiteBalanceLocked(
-            payload['whiteBalanceLocked'] == true,
-          );
+        if (payload.containsKey('manualFocusDistance') || payload.containsKey('manualFocusEnabled')) {
+          await _cameraService.applyOpticsProfile(payload);
         }
         final preset = _cameraService.storeCurrentPreset();
         return <String, dynamic>{
@@ -572,9 +500,7 @@ class _CameraScreenState extends State<CameraScreen>
           'preset': <String, dynamic>{
             'zoom': preset.zoom,
             'focusLocked': preset.focusLocked,
-            'exposureLocked': preset.exposureLocked,
             'exposureOffset': preset.exposureOffset,
-            'whiteBalanceLocked': preset.whiteBalanceLocked,
             'captureQuality': preset.captureQuality,
             'timestampMs': preset.timestampMs,
           },
@@ -631,10 +557,7 @@ class _CameraScreenState extends State<CameraScreen>
   Widget build(BuildContext context) {
     final bool initialized = _cameraService.cameraInitialized;
     final bool focusSupported = _cameraService.focusSupported && initialized;
-    final bool exposureSupported =
-        _cameraService.exposureSupported && initialized;
-    final bool wbSupported =
-        _cameraService.whiteBalanceSupported && initialized;
+    const bool exposureSupported = false;
     final bool zoomUsable =
         initialized &&
         (_cameraService.zoomSupported || _cameraService.canSelectUltraWide);
@@ -671,8 +594,6 @@ class _CameraScreenState extends State<CameraScreen>
               _buildFocusPanel(focusSupported),
               const SizedBox(height: 10),
               _buildExposurePanel(exposureSupported),
-              const SizedBox(height: 10),
-              _buildWhiteBalancePanel(wbSupported),
               const SizedBox(height: 10),
               _buildReliabilityPanel(),
               const SizedBox(height: 10),
@@ -1126,14 +1047,13 @@ class _CameraScreenState extends State<CameraScreen>
                 ),
               ],
             ),
-            SwitchListTile(
-              value: _cameraService.focusLocked,
-              onChanged: focusSupported ? _toggleFocusLock : null,
-              title: const Text('Lock Focus'),
+            ListTile(
+              contentPadding: EdgeInsets.zero,
+              title: const Text('Optics profile'),
               subtitle: Text(
                 focusSupported
-                    ? 'Use AF once, then lock for stable captures.'
-                    : 'Focus lock is not supported on this device/camera.',
+                    ? 'The first accepted calibration image is used to freeze manual focus for the rest of calibration.'
+                    : 'This camera reports autofocus only. The app will still store the reported optics state.',
               ),
             ),
           ],
@@ -1159,16 +1079,6 @@ class _CameraScreenState extends State<CameraScreen>
           children: <Widget>[
             Text('Exposure', style: Theme.of(context).textTheme.titleMedium),
             const SizedBox(height: 6),
-            SwitchListTile(
-              value: _cameraService.exposureLocked,
-              onChanged: exposureSupported ? _toggleExposureLock : null,
-              title: const Text('Lock Exposure (AE Lock)'),
-              subtitle: Text(
-                exposureSupported
-                    ? 'Recommended for deterministic laser-line intensity.'
-                    : 'Exposure control is not supported on this device/camera.',
-              ),
-            ),
             if (exposureSupported && hasRange) ...<Widget>[
               Text(
                 'Exposure Offset: ${sliderExp.toStringAsFixed(2)} '
@@ -1183,55 +1093,20 @@ class _CameraScreenState extends State<CameraScreen>
                     _exposureDragging = true;
                   });
                 },
-                onChanged: _cameraService.exposureLocked
-                    ? null
-                    : (double value) {
-                        setState(() {
-                          _pendingExposureOffset = value;
-                        });
-                      },
-                onChangeEnd: _cameraService.exposureLocked
-                    ? null
-                    : (double value) async {
-                        setState(() {
-                          _exposureDragging = false;
-                        });
-                        await _changeExposureOffset(value);
-                      },
+                onChanged: (double value) {
+                  setState(() {
+                    _pendingExposureOffset = value;
+                  });
+                },
+                onChangeEnd: (double value) async {
+                  setState(() {
+                    _exposureDragging = false;
+                  });
+                  await _changeExposureOffset(value);
+                },
               ),
-              if (_cameraService.exposureLocked)
-                const Text('Unlock exposure to adjust the offset slider.'),
             ] else
               const Text('Exposure offset slider unavailable on this device.'),
-          ],
-        ),
-      ),
-    );
-  }
-
-  Widget _buildWhiteBalancePanel(bool wbSupported) {
-    final bool canToggle = _cameraService.cameraInitialized;
-    return Card(
-      child: Padding(
-        padding: const EdgeInsets.all(10),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: <Widget>[
-            Text(
-              'White Balance',
-              style: Theme.of(context).textTheme.titleMedium,
-            ),
-            const SizedBox(height: 6),
-            SwitchListTile(
-              value: _cameraService.whiteBalanceLocked,
-              onChanged: canToggle ? _toggleWhiteBalanceLock : null,
-              title: const Text('AWB Lock'),
-              subtitle: Text(
-                wbSupported
-                    ? 'Lock for stable color response.'
-                    : 'AWB lock is currently not exposed by Flutter camera APIs on many Android devices.',
-              ),
-            ),
           ],
         ),
       ),
@@ -1337,9 +1212,6 @@ class _LivePreviewScreenState extends State<LivePreviewScreen> {
       animation: widget.cameraService,
       builder: (BuildContext context, Widget? child) {
         final camera = widget.cameraService;
-        final focusLocked = camera.focusLocked;
-        final exposureLocked = camera.exposureLocked;
-        final wbLocked = camera.whiteBalanceLocked;
         final focusDistance = camera.focusDistance;
         final focusState = camera.focusState;
 
@@ -1386,9 +1258,6 @@ class _LivePreviewScreenState extends State<LivePreviewScreen> {
                         crossAxisAlignment: CrossAxisAlignment.start,
                         children: <Widget>[
                           Text('Focus: $focusState'),
-                          Text('Focus locked: ${focusLocked ? 'YES' : 'NO'}'),
-                          Text('WB locked: ${wbLocked ? 'YES' : 'NO'}'),
-                          Text('Exposure locked: ${exposureLocked ? 'YES' : 'NO'}'),
                           Text(
                             'Focus distance: ${focusDistance == null ? '-' : focusDistance.toStringAsFixed(4)}',
                           ),
@@ -1416,29 +1285,6 @@ class _LivePreviewScreenState extends State<LivePreviewScreen> {
                             ElevatedButton(
                               onPressed: _runAfOnce,
                               child: const Text('AF Once'),
-                            ),
-                            FilledButton(
-                              style: FilledButton.styleFrom(
-                                backgroundColor: focusLocked ? Colors.green.shade700 : null,
-                              ),
-                              onPressed: () async {
-                                await widget.cameraService.setFocusLocked(!focusLocked);
-                              },
-                              child: Text(focusLocked ? 'Focus Locked' : 'Focus Lock'),
-                            ),
-                            FilterChip(
-                              label: const Text('WB Lock'),
-                              selected: wbLocked,
-                              onSelected: (bool value) async {
-                                await widget.cameraService.setWhiteBalanceLocked(value);
-                              },
-                            ),
-                            FilterChip(
-                              label: const Text('Exposure Lock'),
-                              selected: exposureLocked,
-                              onSelected: (bool value) async {
-                                await widget.cameraService.setExposureLocked(value);
-                              },
                             ),
                           ],
                         ),

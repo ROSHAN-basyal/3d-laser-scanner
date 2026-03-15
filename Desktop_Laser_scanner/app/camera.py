@@ -18,6 +18,7 @@ class CameraConnectionResult:
 class CameraControlResult:
     success: bool
     message: str
+    data: Optional[dict[str, Any]] = None
 
 
 @dataclass
@@ -32,6 +33,7 @@ class CameraManager:
         self._capture: Optional[cv2.VideoCapture] = None
         self._http_base_url: Optional[str] = None
         self._http_timeout_sec = 5.0
+        self._http_capture_timeout_sec = 15.0
         self._last_status: dict[str, Any] | None = None
 
         self.source_type: str = ""
@@ -108,7 +110,10 @@ class CameraManager:
             return RemoteCaptureResult(False, "HTTP camera API is not connected.", None)
 
         try:
-            payload, headers = self._http_post_bytes(f"{self._http_base_url}/capture")
+            payload, headers = self._http_post_bytes(
+                f"{self._http_base_url}/capture",
+                timeout=self._http_capture_timeout_sec,
+            )
         except error.HTTPError as exc:
             message = self._extract_http_error_message(exc)
             return RemoteCaptureResult(False, f"Remote capture failed: {message}", None)
@@ -154,32 +159,14 @@ class CameraManager:
             fallback_payload={"action": "af_once"},
         )
 
-    def remote_set_focus_lock(self, lock: bool) -> CameraControlResult:
-        return self._post_control_with_fallback(
-            primary="focus_lock",
-            payload={"enabled": bool(lock)},
-            fallback="focus",
-            fallback_payload={"lock": bool(lock)},
-        )
+    def remote_capture_optics_profile(self) -> CameraControlResult:
+        return self._post_control("capture-optics-profile", {})
 
-    def remote_set_exposure_lock(self, lock: bool) -> CameraControlResult:
-        return self._post_control_with_fallback(
-            primary="exposure_lock",
-            payload={"enabled": bool(lock)},
-            fallback="exposure",
-            fallback_payload={"lock": bool(lock)},
-        )
+    def remote_apply_optics_profile(self, profile: dict[str, Any]) -> CameraControlResult:
+        return self._post_control("apply-optics-profile", dict(profile))
 
     def remote_set_exposure_offset(self, offset: float) -> CameraControlResult:
         return self._post_control("exposure", {"offset": float(offset)})
-
-    def remote_set_white_balance_lock(self, lock: bool) -> CameraControlResult:
-        return self._post_control_with_fallback(
-            primary="wb_lock",
-            payload={"enabled": bool(lock)},
-            fallback="white-balance",
-            fallback_payload={"lock": bool(lock)},
-        )
 
     def remote_apply_preset(self, name: str) -> CameraControlResult:
         payload = {"name": name} if name else {}
@@ -201,10 +188,9 @@ class CameraManager:
         payload: dict[str, Any] = {}
         for key in (
             "zoom",
-            "focusLocked",
-            "exposureLocked",
+            "manualFocusEnabled",
+            "manualFocusDistance",
             "exposureOffset",
-            "whiteBalanceLocked",
             "captureQuality",
         ):
             if key in preset:
@@ -229,10 +215,7 @@ class CameraManager:
         if not applied:
             return CameraControlResult(False, "Camera driver does not support autofocus control.")
 
-        return CameraControlResult(
-            True,
-            "Autofocus locked." if locked else "Autofocus unlocked.",
-        )
+        return CameraControlResult(True, "Autofocus locked." if locked else "Autofocus unlocked.")
 
     def _connect_local_webcam(self) -> CameraConnectionResult:
         attempts = self._local_webcam_backends()
@@ -286,7 +269,7 @@ class CameraManager:
         self._last_status = data.get("status") if isinstance(data.get("status"), dict) else self._last_status
         success = bool(data.get("ok", True))
         message = str(data.get("message") or data.get("note") or "Command applied.")
-        return CameraControlResult(success, message)
+        return CameraControlResult(success, message, data=data)
 
     def _post_control_with_fallback(
         self,
@@ -331,9 +314,10 @@ class CameraManager:
         with request.urlopen(req, timeout=self._http_timeout_sec) as response:  # noqa: S310
             return response.read()
 
-    def _http_post_bytes(self, url: str) -> Tuple[bytes, Any]:
+    def _http_post_bytes(self, url: str, *, timeout: Optional[float] = None) -> Tuple[bytes, Any]:
         req = request.Request(url=url, method="POST")
-        with request.urlopen(req, timeout=self._http_timeout_sec) as response:  # noqa: S310
+        effective_timeout = timeout if timeout is not None else self._http_timeout_sec
+        with request.urlopen(req, timeout=effective_timeout) as response:  # noqa: S310
             return response.read(), response.headers
 
     @staticmethod
