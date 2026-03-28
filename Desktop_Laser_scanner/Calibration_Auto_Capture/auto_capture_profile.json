@@ -1,0 +1,14 @@
+{
+  "steps_each_direction": 5,
+  "microstep": 16,
+  "arc_per_pose_deg": 8.0,
+  "pulse_us": 3000,
+  "settle_ms": 80,
+  "motor_steps_per_rev": 200,
+  "left_direction": 0,
+  "right_direction": 1,
+  "steps_per_pose": 71,
+  "arc_per_pose_effective_deg": 7.9875,
+  "total_pose_count": 11,
+  "total_motor_moves": 10
+}

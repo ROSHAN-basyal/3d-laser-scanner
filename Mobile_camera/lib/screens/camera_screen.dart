@@ -9,10 +9,23 @@ import 'package:wakelock_plus/wakelock_plus.dart';
 import '../models/status.dart';
 import '../services/camera_controller_service.dart';
 import '../services/http_server.dart';
+import '../theme/scanner_theme.dart';
 import '../utils/network.dart';
 
+// ──────────────────────────────────────────────────────────────────────────────
+//  CameraScreen — main control surface
+// ──────────────────────────────────────────────────────────────────────────────
 class CameraScreen extends StatefulWidget {
-  const CameraScreen({super.key});
+  const CameraScreen({
+    super.key,
+    required this.isDarkMode,
+    required this.onDarkModeChanged,
+    required this.onToggleTheme,
+  });
+
+  final bool isDarkMode;
+  final ValueChanged<bool> onDarkModeChanged;
+  final VoidCallback onToggleTheme;
 
   @override
   State<CameraScreen> createState() => _CameraScreenState();
@@ -30,17 +43,15 @@ class _CameraScreenState extends State<CameraScreen>
   bool _wasCameraActiveBeforePause = false;
   bool _wasServerActiveBeforePause = false;
   bool _zoomDragging = false;
-  bool _exposureDragging = false;
   bool _qualityDragging = false;
-  bool _showLivePreview = false;
 
   String? _deviceIp;
-  String _message = 'Initializing...';
+  String _message = 'Initializing…';
   ResolutionPreset _selectedPreset = ResolutionPreset.high;
   double? _pendingZoom;
-  double? _pendingExposureOffset;
   int? _pendingCaptureQuality;
 
+  // ── Lifecycle ────────────────────────────────────────────────────────────
   @override
   void initState() {
     super.initState();
@@ -80,31 +91,24 @@ class _CameraScreenState extends State<CameraScreen>
       _wasServerActiveBeforePause = _httpService.isRunning;
       await _httpService.stop();
       await _cameraService.stopCamera();
-      _setMessage('Stopped camera/server while app is backgrounded.');
+      _setMessage('Paused — camera & server stopped.');
       return;
     }
-
     if (state == AppLifecycleState.resumed) {
-      if (_wasCameraActiveBeforePause) {
-        await _startCamera();
-      }
-      if (_wasServerActiveBeforePause) {
-        await _startServer();
-      }
+      if (_wasCameraActiveBeforePause) await _startCamera();
+      if (_wasServerActiveBeforePause) await _startServer();
       await _refreshIp();
       _setMessage('Resumed.');
     }
   }
 
   Future<void> _initialize() async {
-    final PermissionStatus cameraPermission = await Permission.camera.request();
-    if (!cameraPermission.isGranted) {
-      _setMessage('Camera permission is required to start native camera.');
+    final PermissionStatus p = await Permission.camera.request();
+    if (!p.isGranted) {
+      _setMessage('Camera permission required.');
       return;
     }
-    if (_keepScreenAwake) {
-      await WakelockPlus.enable();
-    }
+    if (_keepScreenAwake) await WakelockPlus.enable();
     await _startCamera();
     await _startServer();
     await _refreshIp();
@@ -112,45 +116,30 @@ class _CameraScreenState extends State<CameraScreen>
   }
 
   void _onStateChanged() {
-    if (!mounted) {
-      return;
-    }
+    if (!mounted) return;
     setState(() {
       _selectedPreset = _cameraService.resolutionPreset;
-      if (!_zoomDragging) {
-        _pendingZoom = _cameraService.currentZoom;
-      }
-      if (!_exposureDragging) {
-        _pendingExposureOffset = _cameraService.exposureOffset;
-      }
+      if (!_zoomDragging) _pendingZoom = _cameraService.currentZoom;
       if (!_qualityDragging) {
         _pendingCaptureQuality = _cameraService.captureJpegQuality;
       }
     });
   }
 
+  // ── Camera / Server actions ─────────────────────────────────────────────
   Future<void> _refreshIp() async {
     final String? ip = await NetworkUtils.getLikelyDeviceIp();
-    if (!mounted) {
-      return;
-    }
-    setState(() {
-      _deviceIp = ip;
-    });
+    if (!mounted) return;
+    setState(() => _deviceIp = ip);
   }
 
   Future<void> _startCamera() async {
-    final PermissionStatus cameraPermission = await Permission.camera.request();
-    if (!cameraPermission.isGranted) {
-      _setMessage('Camera permission denied.');
-      return;
-    }
+    final PermissionStatus p = await Permission.camera.request();
+    if (!p.isGranted) { _setMessage('Camera permission denied.'); return; }
     try {
       await _cameraService.startCamera(preset: _selectedPreset);
       _setMessage('Camera started (${_cameraService.activeCameraLabel}).');
-    } catch (error) {
-      _setMessage('Camera start failed: $error');
-    }
+    } catch (e) { _setMessage('Camera start failed: $e'); }
   }
 
   Future<void> _stopCamera() async {
@@ -159,199 +148,114 @@ class _CameraScreenState extends State<CameraScreen>
   }
 
   Future<void> _switchCamera(String? cameraId) async {
-    if (cameraId == null || cameraId.trim().isEmpty) {
-      return;
-    }
+    if (cameraId == null || cameraId.trim().isEmpty) return;
     try {
-      final CameraSwitchResult result = await _cameraService
-          .setActiveCameraById(cameraId);
-      _setMessage(result.note);
-    } catch (error) {
-      _setMessage('Camera switch failed: $error');
-    }
+      final CameraSwitchResult r = await _cameraService.setActiveCameraById(cameraId);
+      _setMessage(r.note);
+    } catch (e) { _setMessage('Camera switch failed: $e'); }
   }
 
   Future<void> _applyPreset(ResolutionPreset preset) async {
     try {
       await _cameraService.setResolutionPreset(preset);
-      setState(() {
-        _selectedPreset = preset;
-      });
-      _setMessage('Resolution preset switched to ${preset.name}.');
-    } catch (error) {
-      _setMessage('Failed to apply resolution preset: $error');
-    }
+      setState(() => _selectedPreset = preset);
+      _setMessage('Resolution → ${preset.name}.');
+    } catch (e) { _setMessage('Preset failed: $e'); }
   }
 
   Future<void> _setZoom(double value) async {
     try {
-      final ZoomControlResult result = await _cameraService.setZoomWithFallback(
-        value,
-      );
-      if (mounted) {
-        setState(() {
-          _pendingZoom = _cameraService.currentZoom;
-        });
-      }
-      _setMessage(result.note);
-    } catch (error) {
-      _setMessage('Zoom failed: $error');
-    }
+      final ZoomControlResult r = await _cameraService.setZoomWithFallback(value);
+      if (mounted) setState(() => _pendingZoom = _cameraService.currentZoom);
+      _setMessage(r.note);
+    } catch (e) { _setMessage('Zoom failed: $e'); }
   }
 
-  Future<void> _applyZoomPreset(double value) async {
-    await _setZoom(value);
-  }
+  Future<void> _applyZoomPreset(double value) async => _setZoom(value);
 
   Future<void> _applyCalibrationFovPreset() async {
     try {
-      final ZoomControlResult result = await _cameraService
-          .applyCalibrationFovPreset();
-      if (mounted) {
-        setState(() {
-          _pendingZoom = _cameraService.currentZoom;
-        });
-      }
-      _setMessage(result.note);
-    } catch (error) {
-      _setMessage('Calibration FOV preset failed: $error');
-    }
+      final ZoomControlResult r = await _cameraService.applyCalibrationFovPreset();
+      if (mounted) setState(() => _pendingZoom = _cameraService.currentZoom);
+      _setMessage(r.note);
+    } catch (e) { _setMessage('Calibration FOV failed: $e'); }
   }
 
   Future<void> _selectWidestLens() async {
     try {
-      final CameraSwitchResult result = await _cameraService
-          .selectWidestBackCamera();
-      if (mounted) {
-        setState(() {
-          _pendingZoom = _cameraService.currentZoom;
-        });
-      }
-      _setMessage(result.note);
-    } catch (error) {
-      _setMessage('Widest lens selection failed: $error');
-    }
+      final CameraSwitchResult r = await _cameraService.selectWidestBackCamera();
+      if (mounted) setState(() => _pendingZoom = _cameraService.currentZoom);
+      _setMessage(r.note);
+    } catch (e) { _setMessage('Widest lens failed: $e'); }
   }
 
   Future<void> _startServer() async {
     final int? port = int.tryParse(_portController.text.trim());
     if (port == null || port <= 0 || port > 65535) {
-      _setMessage('Invalid server port.');
-      return;
+      _setMessage('Invalid port.'); return;
     }
-
     try {
       await _httpService.start(port: port);
       await _refreshIp();
-      _setMessage('HTTP server started on port $port.');
-    } catch (error) {
-      _setMessage('Server start failed: $error');
-    }
+      _setMessage('Server started on port $port.');
+    } catch (e) { _setMessage('Server failed: $e'); }
   }
 
   Future<void> _stopServer() async {
     await _httpService.stop();
-    _setMessage('HTTP server stopped.');
+    _setMessage('Server stopped.');
   }
 
   Future<void> _setKeepAwake(bool value) async {
-    setState(() {
-      _keepScreenAwake = value;
-    });
-    if (value) {
-      await WakelockPlus.enable();
-    } else {
-      await WakelockPlus.disable();
-    }
+    setState(() => _keepScreenAwake = value);
+    value ? await WakelockPlus.enable() : await WakelockPlus.disable();
   }
 
   Future<void> _runAfOnce() async {
     try {
       await _cameraService.autoFocusOnce();
-      _setMessage('AF once completed.');
-    } catch (error) {
-      _setMessage('AF once failed: $error');
-    }
-  }
-
-  Future<void> _changeExposureOffset(double value) async {
-    try {
-      await _cameraService.setExposureOffset(value);
-      if (mounted) {
-        setState(() {
-          _pendingExposureOffset = _cameraService.exposureOffset;
-        });
-      }
-      _setMessage(
-        'Exposure offset set to ${_cameraService.exposureOffset.toStringAsFixed(2)}.',
-      );
-    } catch (error) {
-      _setMessage('Exposure offset failed: $error');
-    }
+      _setMessage('AF complete.');
+    } catch (e) { _setMessage('AF failed: $e'); }
   }
 
   Future<void> _applyLaserPreset() async {
     try {
       await _cameraService.applyLaserScanPreset();
       _setMessage('Laser Scan Preset applied.');
-    } catch (error) {
-      _setMessage('Preset failed: $error');
-    }
+    } catch (e) { _setMessage('Preset failed: $e'); }
   }
 
   Future<void> _testCapture() async {
     try {
-      final CaptureResult result = await _cameraService.captureJpeg();
-      final String localSuffix = result.localPath == null
-          ? ''
-          : ' (saved locally: ${result.localPath})';
-      _setMessage(
-        'Captured #${result.captureId} at ${result.timestampMs}$localSuffix',
-      );
-    } catch (error) {
-      _setMessage('Test capture failed: $error');
-    }
+      final CaptureResult r = await _cameraService.captureJpeg();
+      _setMessage('Captured #${r.captureId}');
+    } catch (e) { _setMessage('Capture failed: $e'); }
   }
 
   Future<void> _setCaptureQuality(int quality) async {
     try {
       final int applied = await _cameraService.setCaptureQuality(quality);
-      if (mounted) {
-        setState(() {
-          _pendingCaptureQuality = applied;
-        });
-      }
-      _setMessage('Capture JPEG quality set to $applied.');
-    } catch (error) {
-      _setMessage('Capture quality update failed: $error');
-    }
+      if (mounted) setState(() => _pendingCaptureQuality = applied);
+      _setMessage('JPEG quality → $applied.');
+    } catch (e) { _setMessage('Quality update failed: $e'); }
   }
 
   Future<void> _openLivePreviewScreen() async {
     if (!_cameraService.cameraInitialized) {
-      _setMessage('Start camera first.');
-      return;
+      _setMessage('Start camera first.'); return;
     }
-    setState(() {
-      _showLivePreview = true;
-    });
     await Navigator.of(context).push(
       MaterialPageRoute<void>(
         fullscreenDialog: true,
-        builder: (BuildContext context) => LivePreviewScreen(
+        builder: (_) => LivePreviewScreen(
           cameraService: _cameraService,
           baseUrl: _baseUrl,
         ),
       ),
     );
-    if (!mounted) {
-      return;
-    }
-    setState(() {
-      _showLivePreview = false;
-    });
   }
 
+  // ── Remote control handler (kept identical — it's server API) ───────────
   Future<Map<String, dynamic>> _handleRemoteControl(
     String command,
     Map<String, dynamic> payload,
@@ -361,31 +265,36 @@ class _CameraScreenState extends State<CameraScreen>
         await _cameraService.autoFocusOnce();
         return _okResult('AF once executed.');
 
-      case 'focus_lock': {
+      case 'focus_lock':
         return <String, dynamic>{
           'ok': false,
-          'message': 'Direct focus lock control has been removed. Use optics profile capture/apply.',
+          'message': 'Use optics profile capture/apply instead.',
           'status': _buildStatusJson(),
         };
-      }
 
-      case 'capture-optics-profile': {
+      case 'capture-optics-profile':
         final Map<String, dynamic> profile = await _cameraService.captureOpticsProfile();
-        return <String, dynamic>{
-          ...profile,
-          'status': _buildStatusJson(),
-        };
-      }
+        return <String, dynamic>{...profile, 'status': _buildStatusJson()};
 
-      case 'apply-optics-profile': {
+      case 'capture-focus-reference':
+        final Map<String, dynamic> profile = await _cameraService.captureOpticsProfile();
+        return <String, dynamic>{...profile, 'status': _buildStatusJson()};
+
+      case 'focus-point-lock':
+        final double x = ((payload['x'] as num?) ?? 0.5).toDouble().clamp(0.0, 1.0);
+        final double y = ((payload['y'] as num?) ?? 0.5).toDouble().clamp(0.0, 1.0);
+        final Map<String, dynamic> profile = await _cameraService.focusAndLockAtPoint(Offset(x, y));
+        return <String, dynamic>{...profile, 'status': _buildStatusJson()};
+
+      case 'apply-optics-profile':
         final Map<String, dynamic> applied = await _cameraService.applyOpticsProfile(payload);
-        return <String, dynamic>{
-          ...applied,
-          'status': _buildStatusJson(),
-        };
-      }
+        return <String, dynamic>{...applied, 'status': _buildStatusJson()};
 
-      case 'preset': {
+      case 'apply-session-optics':
+        final Map<String, dynamic> applied = await _cameraService.applyOpticsProfile(payload);
+        return <String, dynamic>{...applied, 'status': _buildStatusJson()};
+
+      case 'preset':
         final String name = (payload['name'] ?? 'calibration').toString();
         if (name == 'scan') {
           await _cameraService.applyLaserScanPreset();
@@ -405,7 +314,6 @@ class _CameraScreenState extends State<CameraScreen>
           },
           'status': _buildStatusJson(),
         };
-      }
 
       case 'focus':
         final String action = (payload['action'] ?? '').toString();
@@ -416,79 +324,54 @@ class _CameraScreenState extends State<CameraScreen>
         if (payload.containsKey('lock')) {
           return <String, dynamic>{
             'ok': false,
-            'message': 'Direct focus lock control has been removed. Use optics profile capture/apply.',
+            'message': 'Use optics profile capture/apply instead.',
             'status': _buildStatusJson(),
           };
         }
-        throw ArgumentError('Invalid focus command payload.');
+        throw ArgumentError('Invalid focus command.');
 
       case 'exposure':
         if (payload.containsKey('offset')) {
           final num raw = payload['offset'] as num;
           await _cameraService.setExposureOffset(raw.toDouble());
-          return _okResult(
-            'Exposure offset set to ${_cameraService.exposureOffset.toStringAsFixed(2)}.',
-          );
+          return _okResult('Exposure offset set.');
         }
-        throw ArgumentError('Invalid exposure command payload.');
+        throw ArgumentError('Invalid exposure command.');
 
       case 'capture-quality':
-        if (!payload.containsKey('quality')) {
-          throw ArgumentError('Missing quality value.');
-        }
-        final int quality = (payload['quality'] as num).toInt();
-        final int applied = await _cameraService.setCaptureQuality(quality);
-        return _okResult('Capture quality set to $applied.');
+        if (!payload.containsKey('quality')) throw ArgumentError('Missing quality.');
+        final int q = (payload['quality'] as num).toInt();
+        final int applied = await _cameraService.setCaptureQuality(q);
+        return _okResult('Quality → $applied.');
 
       case 'zoom':
-        if (!payload.containsKey('zoom')) {
-          throw ArgumentError('Missing zoom value.');
-        }
+        if (!payload.containsKey('zoom')) throw ArgumentError('Missing zoom.');
         final num raw = payload['zoom'] as num;
-        final ZoomControlResult result = await _cameraService
-            .setZoomWithFallback(raw.toDouble());
+        final ZoomControlResult r = await _cameraService.setZoomWithFallback(raw.toDouble());
         return <String, dynamic>{
-          'ok': result.ok,
-          'zoom': result.zoom,
-          'mode': result.mode,
-          'cameraId': result.cameraId,
-          'note': result.note,
+          'ok': r.ok, 'zoom': r.zoom, 'mode': r.mode,
+          'cameraId': r.cameraId, 'note': r.note,
           'status': _buildStatusJson(),
         };
 
       case 'camera':
         final String cameraId = (payload['cameraId'] ?? '').toString().trim();
-        if (cameraId.isEmpty) {
-          throw ArgumentError('Missing cameraId value.');
-        }
-        final CameraSwitchResult switched = await _cameraService
-            .setActiveCameraById(cameraId);
+        if (cameraId.isEmpty) throw ArgumentError('Missing cameraId.');
+        final CameraSwitchResult sw = await _cameraService.setActiveCameraById(cameraId);
         return <String, dynamic>{
-          'ok': switched.ok,
-          'cameraId': switched.cameraId,
-          'note': switched.note,
+          'ok': sw.ok, 'cameraId': sw.cameraId, 'note': sw.note,
           'status': _buildStatusJson(),
         };
 
       case 'apply-preset-values':
         if (payload.containsKey('zoom')) {
-          final num rawZoom = payload['zoom'] as num;
-          await _cameraService.setZoomWithFallback(rawZoom.toDouble());
+          await _cameraService.setZoomWithFallback((payload['zoom'] as num).toDouble());
         }
         if (payload.containsKey('captureQuality')) {
-          final int quality = (payload['captureQuality'] as num).toInt();
-          await _cameraService.setCaptureQuality(quality);
+          await _cameraService.setCaptureQuality((payload['captureQuality'] as num).toInt());
         }
         if (payload.containsKey('exposureOffset')) {
-          final num offset = payload['exposureOffset'] as num;
-          try {
-            await _cameraService.setExposureOffset(offset.toDouble());
-          } catch (_) {
-            // Keep going for unsupported controls.
-          }
-        }
-        if (payload.containsKey('focusLocked')) {
-          // Legacy key ignored; optics profiles now own focus freezing.
+          try { await _cameraService.setExposureOffset((payload['exposureOffset'] as num).toDouble()); } catch (_) {}
         }
         if (payload.containsKey('manualFocusDistance') || payload.containsKey('manualFocusEnabled')) {
           await _cameraService.applyOpticsProfile(payload);
@@ -498,8 +381,7 @@ class _CameraScreenState extends State<CameraScreen>
           'ok': true,
           'message': 'Preset values applied.',
           'preset': <String, dynamic>{
-            'zoom': preset.zoom,
-            'focusLocked': preset.focusLocked,
+            'zoom': preset.zoom, 'focusLocked': preset.focusLocked,
             'exposureOffset': preset.exposureOffset,
             'captureQuality': preset.captureQuality,
             'timestampMs': preset.timestampMs,
@@ -508,17 +390,13 @@ class _CameraScreenState extends State<CameraScreen>
         };
 
       default:
-        throw ArgumentError('Unknown control command: $command');
+        throw ArgumentError('Unknown command: $command');
     }
   }
 
-  Map<String, dynamic> _okResult(String message) {
-    return <String, dynamic>{
-      'ok': true,
-      'message': message,
-      'status': _buildStatusJson(),
-    };
-  }
+  Map<String, dynamic> _okResult(String message) => <String, dynamic>{
+    'ok': true, 'message': message, 'status': _buildStatusJson(),
+  };
 
   Map<String, dynamic> _buildStatusJson() {
     final ScannerStatus status = _cameraService.buildStatus(
@@ -529,79 +407,170 @@ class _CameraScreenState extends State<CameraScreen>
   }
 
   void _setMessage(String value) {
-    if (!mounted) {
-      return;
-    }
-    setState(() {
-      _message = value;
-    });
+    if (!mounted) return;
+    setState(() => _message = value);
   }
 
   bool get _readyIndicator {
-    final ScannerStatus status = _cameraService.buildStatus(
+    final ScannerStatus s = _cameraService.buildStatus(
       serverRunning: _httpService.isRunning,
       serverPort: _httpService.port,
     );
-    return status.ready;
+    return s.ready;
   }
 
   String get _baseUrl {
-    if (!_httpService.isRunning) {
-      return 'Server offline';
-    }
-    final String host = _deviceIp ?? 'PHONE_IP';
-    return 'http://$host:${_httpService.port}';
+    if (!_httpService.isRunning) return 'Server offline';
+    return 'http://${_deviceIp ?? 'PHONE_IP'}:${_httpService.port}';
   }
 
+  // ════════════════════════════════════════════════════════════════════════════
+  //  BUILD
+  // ════════════════════════════════════════════════════════════════════════════
   @override
   Widget build(BuildContext context) {
-    final bool initialized = _cameraService.cameraInitialized;
-    final bool focusSupported = _cameraService.focusSupported && initialized;
-    const bool exposureSupported = false;
-    final bool zoomUsable =
-        initialized &&
+    final bool init = _cameraService.cameraInitialized;
+    final bool focusOk = _cameraService.focusSupported && init;
+    final bool zoomOk = init &&
         (_cameraService.zoomSupported || _cameraService.canSelectUltraWide);
+    final ScannerPalette palette = context.scannerPalette;
+    final ColorScheme scheme = Theme.of(context).colorScheme;
 
     return Scaffold(
       appBar: AppBar(
-        title: const Text('Laser Scanner Camera Module'),
+        title: const Text('CiCLOPS Scanner'),
         actions: <Widget>[
+          _StatusChip(ready: _readyIndicator),
+          const SizedBox(width: 8),
           IconButton(
-            onPressed: _refreshIp,
-            icon: const Icon(Icons.refresh),
-            tooltip: 'Refresh IP',
+            icon: Icon(
+              widget.isDarkMode ? Icons.light_mode_rounded : Icons.dark_mode_rounded,
+              size: 20,
+            ),
+            tooltip: widget.isDarkMode ? 'Switch to light theme' : 'Switch to dark theme',
+            onPressed: widget.onToggleTheme,
           ),
+          IconButton(
+            icon: const Icon(Icons.refresh_rounded, size: 20),
+            tooltip: 'Refresh IP',
+            onPressed: _refreshIp,
+          ),
+          const SizedBox(width: 4),
         ],
       ),
       body: SafeArea(
-        child: SingleChildScrollView(
-          padding: const EdgeInsets.all(12),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.stretch,
+        child: ListView(
+          padding: const EdgeInsets.fromLTRB(14, 8, 14, 24),
+          children: <Widget>[
+            _buildConnectionBar(palette, scheme),
+            const SizedBox(height: 10),
+            _buildPreviewCard(init, palette),
+            const SizedBox(height: 6),
+            _buildServerSection(palette),
+            const SizedBox(height: 6),
+            _buildCameraSection(init, zoomOk, palette),
+            const SizedBox(height: 6),
+            _buildFocusSection(focusOk, palette),
+            const SizedBox(height: 6),
+            _buildSettingsSection(palette),
+            const SizedBox(height: 12),
+            _buildLogBar(palette),
+          ],
+        ),
+      ),
+    );
+  }
+
+  // ── Connection bar ──────────────────────────────────────────────────────
+  Widget _buildConnectionBar(ScannerPalette palette, ColorScheme scheme) {
+    final bool serverOn = _httpService.isRunning;
+    final bool cameraOn = _cameraService.cameraInitialized;
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+      decoration: BoxDecoration(
+        gradient: LinearGradient(
+          begin: Alignment.topLeft,
+          end: Alignment.bottomRight,
+          colors: <Color>[
+            palette.cardSurface,
+            palette.primary.withValues(alpha: 0.10),
+          ],
+        ),
+        borderRadius: BorderRadius.circular(12),
+        border: Border.all(color: palette.border, width: 0.7),
+        boxShadow: <BoxShadow>[
+          BoxShadow(
+            color: scheme.primary.withValues(alpha: 0.08),
+            blurRadius: 18,
+            offset: const Offset(0, 8),
+          ),
+        ],
+      ),
+      child: Row(
+        children: <Widget>[
+          _DotLabel(on: cameraOn, label: _cameraService.activeCameraLabel),
+          const SizedBox(width: 16),
+          _DotLabel(on: serverOn, label: serverOn ? _baseUrl : 'Server off'),
+          const Spacer(),
+          Text(
+            _cameraService.currentResolutionText,
+            style: TextStyle(color: palette.onSurfaceDim, fontSize: 11),
+          ),
+        ],
+      ),
+    );
+  }
+
+  // ── Preview card ────────────────────────────────────────────────────────
+  Widget _buildPreviewCard(bool initialized, ScannerPalette palette) {
+    return Card(
+      child: InkWell(
+        borderRadius: BorderRadius.circular(14),
+        onTap: initialized ? _openLivePreviewScreen : null,
+        child: Padding(
+          padding: const EdgeInsets.all(16),
+          child: Row(
             children: <Widget>[
-              _buildReadyBanner(),
-              const SizedBox(height: 10),
-              _buildPreviewCard(initialized),
-              const SizedBox(height: 10),
-              _buildStatusCard(),
-              const SizedBox(height: 10),
-              _buildDiagnosticsPanel(),
-              const SizedBox(height: 10),
-              _buildServerControls(),
-              const SizedBox(height: 10),
-              _buildCameraControls(initialized, zoomUsable),
-              const SizedBox(height: 10),
-              _buildFocusPanel(focusSupported),
-              const SizedBox(height: 10),
-              _buildExposurePanel(exposureSupported),
-              const SizedBox(height: 10),
-              _buildReliabilityPanel(),
-              const SizedBox(height: 10),
-              _buildWiredHelpPanel(),
-              const SizedBox(height: 10),
-              Text(
-                'Log: $_message',
-                style: Theme.of(context).textTheme.bodySmall,
+              Container(
+                width: 48,
+                height: 48,
+                decoration: BoxDecoration(
+                  gradient: LinearGradient(
+                    colors: <Color>[
+                      palette.primary.withValues(alpha: 0.14),
+                      palette.secondary.withValues(alpha: 0.16),
+                    ],
+                  ),
+                  borderRadius: BorderRadius.circular(12),
+                ),
+                child: Icon(
+                  Icons.videocam_rounded,
+                  color: initialized ? palette.primary : palette.onSurfaceDim,
+                ),
+              ),
+              const SizedBox(width: 14),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: <Widget>[
+                    Text(
+                      'Live Preview',
+                      style: Theme.of(context).textTheme.titleMedium,
+                    ),
+                    const SizedBox(height: 2),
+                    Text(
+                      initialized
+                          ? 'Tap to open full-screen preview'
+                          : 'Camera not started',
+                      style: TextStyle(color: palette.onSurfaceDim, fontSize: 12),
+                    ),
+                  ],
+                ),
+              ),
+              Icon(
+                Icons.arrow_forward_ios_rounded,
+                size: 16,
+                color: initialized ? palette.onSurfaceDim : palette.border,
               ),
             ],
           ),
@@ -610,182 +579,51 @@ class _CameraScreenState extends State<CameraScreen>
     );
   }
 
-  Widget _buildReadyBanner() {
-    return AnimatedContainer(
-      duration: const Duration(milliseconds: 200),
-      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
-      decoration: BoxDecoration(
-        color: _readyIndicator ? Colors.green.shade700 : Colors.orange.shade700,
-        borderRadius: BorderRadius.circular(12),
-      ),
-      child: Text(
-        _readyIndicator ? 'READY' : 'NOT READY',
-        textAlign: TextAlign.center,
-        style: const TextStyle(
-          color: Colors.white,
-          fontWeight: FontWeight.w700,
-          fontSize: 20,
-          letterSpacing: 1.1,
-        ),
-      ),
-    );
-  }
-
-  Widget _buildPreviewCard(bool initialized) {
+  // ── Server section ──────────────────────────────────────────────────────
+  Widget _buildServerSection(ScannerPalette palette) {
+    final bool running = _httpService.isRunning;
     return Card(
       child: Padding(
-        padding: const EdgeInsets.all(10),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: <Widget>[
-            Text(
-              'Live Preview',
-              style: Theme.of(context).textTheme.titleMedium,
-            ),
-            const SizedBox(height: 8),
-            Text(
-              initialized
-                  ? 'Opens a dedicated preview screen with camera controls.'
-                  : 'Camera preview inactive.',
-            ),
-            const SizedBox(height: 8),
-            FilledButton.icon(
-              onPressed: initialized ? _openLivePreviewScreen : null,
-              icon: const Icon(Icons.open_in_new),
-              label: Text(
-                _showLivePreview ? 'Live Preview Open' : 'Open Live Preview',
-              ),
-            ),
-            const SizedBox(height: 6),
-            const Text(
-              'Capture keeps running in background even when preview is hidden.',
-            ),
-          ],
-        ),
-      ),
-    );
-  }
-
-  Widget _buildDiagnosticsPanel() {
-    final bool can06 = _cameraService.minZoom <= 0.61;
-    return Card(
-      child: Padding(
-        padding: const EdgeInsets.all(10),
+        padding: const EdgeInsets.all(14),
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: <Widget>[
-            Text(
-              'Zoom Diagnostics',
-              style: Theme.of(context).textTheme.titleMedium,
-            ),
-            const SizedBox(height: 8),
-            Text('Permission granted: ${_cameraService.permissionGranted}'),
-            Text('Zoom supported: ${_cameraService.zoomSupported}'),
-            Text(
-              'Min/Max/Current: ${_cameraService.minZoom.toStringAsFixed(2)}x / '
-              '${_cameraService.maxZoom.toStringAsFixed(2)}x / '
-              '${_cameraService.currentZoom.toStringAsFixed(2)}x',
-            ),
-            Text(
-              can06
-                  ? '0.6x achievable via logical back camera zoom ratio.'
-                  : '0.6x NOT achievable via current logical camera path.',
-            ),
-            if (_cameraService.lastError != null)
-              Text('Last error: ${_cameraService.lastError}'),
-          ],
-        ),
-      ),
-    );
-  }
-
-  Widget _buildStatusCard() {
-    final String timestamp = _cameraService.lastCaptureTimestampMs == 0
-        ? '-'
-        : DateTime.fromMillisecondsSinceEpoch(
-            _cameraService.lastCaptureTimestampMs,
-          ).toIso8601String();
-
-    return Card(
-      child: Padding(
-        padding: const EdgeInsets.all(10),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: <Widget>[
-            Text('Status', style: Theme.of(context).textTheme.titleMedium),
-            const SizedBox(height: 8),
-            SelectableText('Base URL: $_baseUrl'),
-            Text('Phone IP: ${_deviceIp ?? 'Unknown'}'),
-            Text('Camera: ${_cameraService.activeCameraLabel}'),
-            Text(
-              'Zoom: ${_cameraService.currentZoom.toStringAsFixed(2)}x '
-              '(min ${_cameraService.minZoom.toStringAsFixed(2)}x / '
-              'max ${_cameraService.maxZoom.toStringAsFixed(2)}x)',
-            ),
-            Text('Capture quality: ${_cameraService.captureJpegQuality}'),
-            Text('Resolution: ${_cameraService.currentResolutionText}'),
-            const Text(
-              'Endpoints: /status /preview /capture /control/focus /control/exposure '
-              '/control/white-balance /control/preset /control/zoom /control/camera '
-              '/control/capture-quality /control/apply-preset-values',
-            ),
-            Text('Server: ${_httpService.isRunning ? 'Running' : 'Stopped'}'),
-            Text(
-              'Camera Init: ${_cameraService.cameraInitialized ? 'Initialized' : 'Stopped'}',
-            ),
-            Text('Last capture ID: ${_cameraService.lastCaptureId}'),
-            Text('Last capture time: $timestamp'),
-          ],
-        ),
-      ),
-    );
-  }
-
-  Widget _buildServerControls() {
-    return Card(
-      child: Padding(
-        padding: const EdgeInsets.all(10),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: <Widget>[
-            Text(
-              'Server Controls',
-              style: Theme.of(context).textTheme.titleMedium,
-            ),
-            const SizedBox(height: 8),
+            _SectionHeader(icon: Icons.dns_rounded, title: 'Server'),
+            const SizedBox(height: 10),
             Row(
               children: <Widget>[
-                Expanded(
+                SizedBox(
+                  width: 100,
                   child: TextField(
                     controller: _portController,
                     keyboardType: TextInputType.number,
+                    style: const TextStyle(fontSize: 13),
                     decoration: const InputDecoration(
-                      labelText: 'HTTP Port',
-                      border: OutlineInputBorder(),
+                      labelText: 'Port',
+                      isDense: true,
+                      contentPadding: EdgeInsets.symmetric(
+                        horizontal: 12,
+                        vertical: 10,
+                      ),
                     ),
                   ),
                 ),
                 const SizedBox(width: 10),
-                FilledButton(
-                  onPressed: _startServer,
-                  child: const Text('Apply'),
-                ),
-              ],
-            ),
-            const SizedBox(height: 8),
-            Wrap(
-              spacing: 8,
-              runSpacing: 8,
-              children: <Widget>[
-                FilledButton.icon(
-                  onPressed: _httpService.isRunning ? null : _startServer,
-                  icon: const Icon(Icons.play_arrow),
-                  label: const Text('Start Server'),
-                ),
-                FilledButton.tonalIcon(
-                  onPressed: _httpService.isRunning ? _stopServer : null,
-                  icon: const Icon(Icons.stop),
-                  label: const Text('Stop Server'),
+                Expanded(
+                  child: FilledButton.icon(
+                    onPressed: running ? _stopServer : _startServer,
+                    icon: Icon(
+                      running ? Icons.stop_rounded : Icons.play_arrow_rounded,
+                      size: 18,
+                    ),
+                    label: Text(running ? 'Stop' : 'Start'),
+                    style: running
+                        ? FilledButton.styleFrom(
+                            backgroundColor: palette.error.withValues(alpha: 0.16),
+                            foregroundColor: palette.error,
+                          )
+                        : null,
+                  ),
                 ),
               ],
             ),
@@ -795,266 +633,202 @@ class _CameraScreenState extends State<CameraScreen>
     );
   }
 
-  Widget _buildCameraControls(bool initialized, bool zoomUsable) {
-    final List<CameraLensOption> cameraOptions = _cameraService.cameraOptions;
-    final String selectedCameraId = _cameraService.activeCameraId;
-
-    final double minZoom = _cameraService.minZoom;
-    final double maxZoom = _cameraService.maxZoom;
-    final double currentZoom = _cameraService.currentZoom
-        .clamp(minZoom, maxZoom)
-        .toDouble();
-    final double sliderZoom = (_pendingZoom ?? currentZoom)
-        .clamp(minZoom, maxZoom)
-        .toDouble();
-    final bool hasZoomRange = (maxZoom - minZoom).abs() > 0.01;
-    final int backCameraCount = cameraOptions
-        .where((CameraLensOption option) => option.isBack)
-        .length;
-    final bool canAttempt06 =
-        (minZoom <= 0.61) ||
-        _cameraService.canSelectUltraWide ||
-        backCameraCount > 1;
+  // ── Camera section ──────────────────────────────────────────────────────
+  Widget _buildCameraSection(bool initialized, bool zoomUsable, ScannerPalette palette) {
+    final List<CameraLensOption> cameras = _cameraService.cameraOptions;
+    final String selectedId = _cameraService.activeCameraId;
+    final double minZ = _cameraService.minZoom;
+    final double maxZ = _cameraService.maxZoom;
+    final double curZ = _cameraService.currentZoom.clamp(minZ, maxZ).toDouble();
+    final double sliderZ = (_pendingZoom ?? curZ).clamp(minZ, maxZ).toDouble();
+    final bool hasRange = (maxZ - minZ).abs() > 0.01;
+    final int quality = _pendingCaptureQuality ?? _cameraService.captureJpegQuality;
 
     return Card(
       child: Padding(
-        padding: const EdgeInsets.all(10),
+        padding: const EdgeInsets.all(14),
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: <Widget>[
-            Text(
-              'Camera Controls',
-              style: Theme.of(context).textTheme.titleMedium,
-            ),
-            const SizedBox(height: 8),
-            if (cameraOptions.isNotEmpty)
+            _SectionHeader(icon: Icons.camera_alt_rounded, title: 'Camera'),
+            const SizedBox(height: 10),
+
+            // Lens picker
+            if (cameras.isNotEmpty)
               DropdownButtonFormField<String>(
-                initialValue: selectedCameraId.isNotEmpty ? selectedCameraId : null,
+                initialValue: selectedId.isNotEmpty ? selectedId : null,
                 decoration: const InputDecoration(
-                  labelText: 'Camera / Lens',
-                  border: OutlineInputBorder(),
+                  labelText: 'Lens',
+                  isDense: true,
+                  contentPadding: EdgeInsets.symmetric(horizontal: 12, vertical: 10),
                 ),
-                items: cameraOptions.map((CameraLensOption option) {
-                  return DropdownMenuItem<String>(
-                    value: option.id,
-                    child: Text(option.label),
-                  );
+                items: cameras.map((CameraLensOption o) {
+                  return DropdownMenuItem<String>(value: o.id, child: Text(o.label, style: const TextStyle(fontSize: 13)));
                 }).toList(),
                 onChanged: initialized ? _switchCamera : null,
-              )
-            else
-              const Text('No camera options discovered yet.'),
-            const SizedBox(height: 8),
-            Text(
-              'Selected: ${_cameraService.activeCameraLabel}',
-              style: const TextStyle(fontWeight: FontWeight.w600),
-            ),
-            const SizedBox(height: 8),
+              ),
+            const SizedBox(height: 10),
+
+            // Resolution
             Row(
               children: <Widget>[
-                const Text('Resolution Preset: '),
-                const SizedBox(width: 8),
+                Text('Resolution', style: TextStyle(color: palette.onSurfaceDim, fontSize: 12)),
+                const SizedBox(width: 10),
                 Expanded(
                   child: DropdownButton<ResolutionPreset>(
                     value: _selectedPreset,
                     isExpanded: true,
+                    underline: const SizedBox.shrink(),
+                    style: TextStyle(color: palette.onSurface, fontSize: 13),
+                    dropdownColor: palette.elevatedSurface,
                     items: const <DropdownMenuItem<ResolutionPreset>>[
-                      DropdownMenuItem(
-                        value: ResolutionPreset.medium,
-                        child: Text('medium'),
-                      ),
-                      DropdownMenuItem(
-                        value: ResolutionPreset.high,
-                        child: Text('high'),
-                      ),
-                      DropdownMenuItem(
-                        value: ResolutionPreset.veryHigh,
-                        child: Text('veryHigh'),
-                      ),
-                      DropdownMenuItem(
-                        value: ResolutionPreset.max,
-                        child: Text('max'),
-                      ),
+                      DropdownMenuItem(value: ResolutionPreset.medium, child: Text('Medium')),
+                      DropdownMenuItem(value: ResolutionPreset.high, child: Text('High')),
+                      DropdownMenuItem(value: ResolutionPreset.veryHigh, child: Text('Very High')),
+                      DropdownMenuItem(value: ResolutionPreset.max, child: Text('Max')),
                     ],
-                    onChanged: (ResolutionPreset? value) {
-                      if (value == null) {
-                        return;
-                      }
-                      _applyPreset(value);
-                    },
+                    onChanged: (ResolutionPreset? v) { if (v != null) _applyPreset(v); },
                   ),
                 ),
               ],
             ),
-            const SizedBox(height: 8),
-            Text(
-              'Zoom: ${currentZoom.toStringAsFixed(2)}x '
-              '(min ${minZoom.toStringAsFixed(2)}x / max ${maxZoom.toStringAsFixed(2)}x)',
-            ),
-            Text(
-              canAttempt06
-                  ? '0.6x path available: quick preset + lens fallback'
-                  : '0.6x path unavailable in current native logical-camera path.',
-            ),
-            const SizedBox(height: 4),
-            Text(
-              'Capture JPEG quality: ${(_pendingCaptureQuality ?? _cameraService.captureJpegQuality)}',
-            ),
-            Slider(
-              value: ((_pendingCaptureQuality ?? _cameraService.captureJpegQuality)
-                      .clamp(50, 100))
-                  .toDouble(),
-              min: 50,
-              max: 100,
-              divisions: 50,
-              label: '${_pendingCaptureQuality ?? _cameraService.captureJpegQuality}',
-              onChangeStart: initialized
-                  ? (_) {
-                      setState(() {
-                        _qualityDragging = true;
-                      });
-                    }
-                  : null,
-              onChanged: initialized
-                  ? (double v) {
-                      setState(() {
-                        _pendingCaptureQuality = v.round();
-                      });
-                    }
-                  : null,
-              onChangeEnd: initialized
-                  ? (double v) async {
-                      setState(() {
-                        _qualityDragging = false;
-                      });
-                      await _setCaptureQuality(v.round());
-                    }
-                  : null,
-            ),
-            if (zoomUsable && hasZoomRange)
-              Slider(
-                value: sliderZoom,
-                min: minZoom,
-                max: maxZoom,
-                divisions: 100,
-                label: '${sliderZoom.toStringAsFixed(2)}x',
-                onChangeStart: initialized
-                    ? (_) {
-                        setState(() {
-                          _zoomDragging = true;
-                        });
-                      }
-                    : null,
-                onChanged: initialized
-                    ? (double v) {
-                        setState(() {
-                          _pendingZoom = v;
-                        });
-                      }
-                    : null,
-                onChangeEnd: initialized
-                    ? (double v) async {
-                        setState(() {
-                          _zoomDragging = false;
-                        });
-                        await _setZoom(v);
-                      }
-                    : null,
-              )
-            else
-              const Text(
-                'Zoom ratio slider unavailable. Use lens switching if ultra-wide exists.',
-              ),
-            Wrap(
-              spacing: 8,
-              runSpacing: 8,
+            const Divider(height: 20),
+
+            // Zoom
+            Row(
               children: <Widget>[
-                FilledButton.tonal(
-                  onPressed: initialized ? () => _applyZoomPreset(0.6) : null,
-                  child: const Text('0.6x'),
-                ),
-                FilledButton.tonal(
-                  onPressed: initialized ? () => _applyZoomPreset(1.0) : null,
-                  child: const Text('1.0x'),
-                ),
-                FilledButton.tonal(
-                  onPressed: initialized ? () => _applyZoomPreset(2.0) : null,
-                  child: const Text('2.0x'),
-                ),
-                FilledButton(
-                  onPressed: initialized ? _applyCalibrationFovPreset : null,
-                  child: const Text('Calibration FOV Preset'),
-                ),
-                FilledButton.tonal(
-                  onPressed: initialized ? _selectWidestLens : null,
-                  child: const Text('Try Widest Lens'),
+                Text('Zoom', style: TextStyle(color: palette.onSurfaceDim, fontSize: 12)),
+                const SizedBox(width: 8),
+                Text(
+                  '${curZ.toStringAsFixed(1)}x',
+                  style: TextStyle(color: palette.onSurface, fontWeight: FontWeight.w600, fontSize: 13),
                 ),
               ],
             ),
-            const SizedBox(height: 8),
-            const Text(
-              'If 0.6x is unsupported by zoom ratio, app will attempt ultra-wide camera selection.',
+            if (zoomUsable && hasRange)
+              SliderTheme(
+                data: SliderTheme.of(context).copyWith(
+                  trackHeight: 3,
+                  thumbShape: const RoundSliderThumbShape(enabledThumbRadius: 7),
+                ),
+                child: Slider(
+                  value: sliderZ,
+                  min: minZ,
+                  max: maxZ,
+                  onChangeStart: initialized ? (_) => setState(() => _zoomDragging = true) : null,
+                  onChanged: initialized ? (double v) => setState(() => _pendingZoom = v) : null,
+                  onChangeEnd: initialized
+                      ? (double v) async {
+                          setState(() => _zoomDragging = false);
+                          await _setZoom(v);
+                        }
+                      : null,
+                ),
+              ),
+            Wrap(
+              spacing: 6,
+              runSpacing: 6,
+              children: <Widget>[
+                _MiniButton(label: '0.6x', onTap: initialized ? () => _applyZoomPreset(0.6) : null),
+                _MiniButton(label: '1.0x', onTap: initialized ? () => _applyZoomPreset(1.0) : null),
+                _MiniButton(label: '2.0x', onTap: initialized ? () => _applyZoomPreset(2.0) : null),
+                _MiniButton(label: 'Cal FOV', onTap: initialized ? _applyCalibrationFovPreset : null),
+                _MiniButton(label: 'Widest', onTap: initialized ? _selectWidestLens : null),
+              ],
             ),
-            const SizedBox(height: 8),
+            const Divider(height: 20),
+
+            // Quality
+            Row(
+              children: <Widget>[
+                Text('JPEG Quality', style: TextStyle(color: palette.onSurfaceDim, fontSize: 12)),
+                const SizedBox(width: 8),
+                Text('$quality', style: TextStyle(color: palette.onSurface, fontWeight: FontWeight.w600, fontSize: 13)),
+              ],
+            ),
+            SliderTheme(
+              data: SliderTheme.of(context).copyWith(
+                trackHeight: 3,
+                thumbShape: const RoundSliderThumbShape(enabledThumbRadius: 7),
+              ),
+              child: Slider(
+                value: quality.clamp(50, 100).toDouble(),
+                min: 50,
+                max: 100,
+                divisions: 50,
+                onChangeStart: initialized ? (_) => setState(() => _qualityDragging = true) : null,
+                onChanged: initialized ? (double v) => setState(() => _pendingCaptureQuality = v.round()) : null,
+                onChangeEnd: initialized
+                    ? (double v) async {
+                        setState(() => _qualityDragging = false);
+                        await _setCaptureQuality(v.round());
+                      }
+                    : null,
+              ),
+            ),
+            const Divider(height: 20),
+
+            // Action buttons
             Wrap(
               spacing: 8,
               runSpacing: 8,
               children: <Widget>[
                 FilledButton.icon(
                   onPressed: initialized ? null : _startCamera,
-                  icon: const Icon(Icons.videocam),
-                  label: const Text('Start Camera'),
+                  icon: const Icon(Icons.videocam_rounded, size: 16),
+                  label: const Text('Start'),
                 ),
-                FilledButton.tonalIcon(
+                FilledButton.icon(
                   onPressed: initialized ? _stopCamera : null,
-                  icon: const Icon(Icons.videocam_off),
-                  label: const Text('Stop Camera'),
+                  icon: const Icon(Icons.videocam_off_rounded, size: 16),
+                  label: const Text('Stop'),
+                  style: FilledButton.styleFrom(
+                    backgroundColor: palette.elevatedSurface,
+                    foregroundColor: palette.onSurface,
+                  ),
                 ),
-                FilledButton.tonalIcon(
+                FilledButton.icon(
                   onPressed: initialized ? _testCapture : null,
-                  icon: const Icon(Icons.camera_alt),
+                  icon: const Icon(Icons.camera_rounded, size: 16),
                   label: const Text('Test Capture'),
                 ),
-              ],
-            ),
-            const SizedBox(height: 8),
-            FilledButton.tonal(
-              onPressed: initialized ? _applyLaserPreset : null,
-              child: const Text('Laser Scan Preset'),
-            ),
-          ],
-        ),
-      ),
-    );
-  }
-
-  Widget _buildFocusPanel(bool focusSupported) {
-    return Card(
-      child: Padding(
-        padding: const EdgeInsets.all(10),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: <Widget>[
-            Text('Focus', style: Theme.of(context).textTheme.titleMedium),
-            const SizedBox(height: 8),
-            Wrap(
-              spacing: 8,
-              runSpacing: 8,
-              children: <Widget>[
-                FilledButton.tonal(
-                  onPressed: focusSupported ? _runAfOnce : null,
-                  child: const Text('AF Once (Center)'),
+                FilledButton.icon(
+                  onPressed: initialized ? _applyLaserPreset : null,
+                  icon: const Icon(Icons.settings_suggest_rounded, size: 16),
+                  label: const Text('Laser Preset'),
+                  style: FilledButton.styleFrom(
+                    backgroundColor: palette.elevatedSurface,
+                    foregroundColor: palette.onSurface,
+                  ),
                 ),
               ],
             ),
-            ListTile(
-              contentPadding: EdgeInsets.zero,
-              title: const Text('Optics profile'),
-              subtitle: Text(
-                focusSupported
-                    ? 'The first accepted calibration image is used to freeze manual focus for the rest of calibration.'
-                    : 'This camera reports autofocus only. The app will still store the reported optics state.',
+          ],
+        ),
+      ),
+    );
+  }
+
+  // ── Focus section ───────────────────────────────────────────────────────
+  Widget _buildFocusSection(bool focusSupported, ScannerPalette palette) {
+    return Card(
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
+        child: Row(
+          children: <Widget>[
+            Icon(Icons.center_focus_strong_rounded, size: 18, color: palette.onSurfaceDim),
+            const SizedBox(width: 10),
+            const Expanded(
+              child: Text('Focus', style: TextStyle(fontWeight: FontWeight.w600, fontSize: 14)),
+            ),
+            FilledButton(
+              onPressed: focusSupported ? _runAfOnce : null,
+              style: FilledButton.styleFrom(
+                padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
+                minimumSize: Size.zero,
+                tapTargetSize: MaterialTapTargetSize.shrinkWrap,
               ),
+              child: const Text('AF Once', style: TextStyle(fontSize: 12)),
             ),
           ],
         ),
@@ -1062,79 +836,37 @@ class _CameraScreenState extends State<CameraScreen>
     );
   }
 
-  Widget _buildExposurePanel(bool exposureSupported) {
-    final double minExp = _cameraService.minExposureOffset;
-    final double maxExp = _cameraService.maxExposureOffset;
-    final double currentExp = _cameraService.exposureOffset;
-    final double sliderExp = (_pendingExposureOffset ?? currentExp)
-        .clamp(minExp, maxExp)
-        .toDouble();
-    final bool hasRange = (maxExp - minExp).abs() > 0.0001;
-
+  // ── Settings section ────────────────────────────────────────────────────
+  Widget _buildSettingsSection(ScannerPalette palette) {
     return Card(
       child: Padding(
-        padding: const EdgeInsets.all(10),
+        padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 4),
         child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
           children: <Widget>[
-            Text('Exposure', style: Theme.of(context).textTheme.titleMedium),
-            const SizedBox(height: 6),
-            if (exposureSupported && hasRange) ...<Widget>[
-              Text(
-                'Exposure Offset: ${sliderExp.toStringAsFixed(2)} '
-                '(Range ${minExp.toStringAsFixed(1)} to ${maxExp.toStringAsFixed(1)})',
-              ),
-              Slider(
-                value: sliderExp,
-                min: minExp,
-                max: maxExp,
-                onChangeStart: (_) {
-                  setState(() {
-                    _exposureDragging = true;
-                  });
-                },
-                onChanged: (double value) {
-                  setState(() {
-                    _pendingExposureOffset = value;
-                  });
-                },
-                onChangeEnd: (double value) async {
-                  setState(() {
-                    _exposureDragging = false;
-                  });
-                  await _changeExposureOffset(value);
-                },
-              ),
-            ] else
-              const Text('Exposure offset slider unavailable on this device.'),
-          ],
-        ),
-      ),
-    );
-  }
-
-  Widget _buildReliabilityPanel() {
-    return Card(
-      child: Padding(
-        padding: const EdgeInsets.all(10),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: <Widget>[
-            Text('Reliability', style: Theme.of(context).textTheme.titleMedium),
-            const SizedBox(height: 6),
             SwitchListTile(
+              dense: true,
+              value: widget.isDarkMode,
+              onChanged: widget.onDarkModeChanged,
+              title: const Text('Dark Theme', style: TextStyle(fontSize: 13)),
+              secondary: Icon(
+                widget.isDarkMode ? Icons.dark_mode_rounded : Icons.light_mode_rounded,
+                size: 18,
+                color: palette.onSurfaceDim,
+              ),
+            ),
+            SwitchListTile(
+              dense: true,
               value: _cameraService.saveLocally,
-              onChanged: (bool value) => _cameraService.setSaveLocally(value),
-              title: const Text('Save Locally'),
-              subtitle: const Text(
-                'When enabled, captures are also saved to app documents folder.',
-              ),
+              onChanged: (bool v) => _cameraService.setSaveLocally(v),
+              title: const Text('Save Locally', style: TextStyle(fontSize: 13)),
+              secondary: Icon(Icons.save_alt_rounded, size: 18, color: palette.onSurfaceDim),
             ),
             SwitchListTile(
+              dense: true,
               value: _keepScreenAwake,
               onChanged: _setKeepAwake,
-              title: const Text('Keep Screen Awake'),
-              subtitle: const Text('Avoid sleep while scanning sequence runs.'),
+              title: const Text('Keep Screen Awake', style: TextStyle(fontSize: 13)),
+              secondary: Icon(Icons.visibility_rounded, size: 18, color: palette.onSurfaceDim),
             ),
           ],
         ),
@@ -1142,26 +874,25 @@ class _CameraScreenState extends State<CameraScreen>
     );
   }
 
-  Widget _buildWiredHelpPanel() {
-    return Card(
-      child: ExpansionTile(
-        title: const Text('Wired Mode Help'),
-        childrenPadding: const EdgeInsets.fromLTRB(14, 0, 14, 12),
-        children: const <Widget>[
-          Align(
-            alignment: Alignment.centerLeft,
+  // ── Log bar ─────────────────────────────────────────────────────────────
+  Widget _buildLogBar(ScannerPalette palette) {
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
+      decoration: BoxDecoration(
+        color: palette.cardSurface,
+        borderRadius: BorderRadius.circular(8),
+        border: Border.all(color: palette.border, width: 0.5),
+      ),
+      child: Row(
+        children: <Widget>[
+          Icon(Icons.terminal_rounded, size: 14, color: palette.onSurfaceDim),
+          const SizedBox(width: 8),
+          Expanded(
             child: Text(
-              'Option A (Recommended): USB Tethering\n'
-              '1) Connect phone to PC via USB\n'
-              '2) Enable USB tethering on phone\n'
-              '3) Use phone IP shown above with /status, /preview and /capture\n\n'
-              'Option B (Advanced): ADB reverse\n'
-              'Run on PC:\n'
-              'adb reverse tcp:8088 tcp:8088\n'
-              'Then use from PC:\n'
-              'http://127.0.0.1:8088/status\n'
-              'http://127.0.0.1:8088/preview\n'
-              'http://127.0.0.1:8088/capture',
+              _message,
+              style: TextStyle(color: palette.onSurfaceDim, fontSize: 11, fontFamily: 'monospace'),
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
             ),
           ),
         ],
@@ -1170,13 +901,126 @@ class _CameraScreenState extends State<CameraScreen>
   }
 }
 
+// ══════════════════════════════════════════════════════════════════════════════
+//  Small reusable widgets
+// ══════════════════════════════════════════════════════════════════════════════
+
+class _StatusChip extends StatelessWidget {
+  const _StatusChip({required this.ready});
+  final bool ready;
+
+  @override
+  Widget build(BuildContext context) {
+    final ScannerPalette palette = context.scannerPalette;
+    return AnimatedContainer(
+      duration: const Duration(milliseconds: 250),
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 5),
+      decoration: BoxDecoration(
+        color: (ready ? palette.success : palette.warning).withValues(alpha: 0.15),
+        borderRadius: BorderRadius.circular(20),
+        border: Border.all(
+          color: (ready ? palette.success : palette.warning).withValues(alpha: 0.4),
+        ),
+      ),
+      child: Text(
+        ready ? 'READY' : 'NOT READY',
+        style: TextStyle(
+          color: ready ? palette.success : palette.warning,
+          fontWeight: FontWeight.w700,
+          fontSize: 11,
+          letterSpacing: 0.8,
+        ),
+      ),
+    );
+  }
+}
+
+class _DotLabel extends StatelessWidget {
+  const _DotLabel({required this.on, required this.label});
+  final bool on;
+  final String label;
+
+  @override
+  Widget build(BuildContext context) {
+    final ScannerPalette palette = context.scannerPalette;
+    return Row(
+      mainAxisSize: MainAxisSize.min,
+      children: <Widget>[
+        Container(
+          width: 7,
+          height: 7,
+          decoration: BoxDecoration(
+            shape: BoxShape.circle,
+            color: on ? palette.success : palette.onSurfaceDim.withValues(alpha: 0.4),
+          ),
+        ),
+        const SizedBox(width: 6),
+        Text(label, style: TextStyle(color: palette.onSurface, fontSize: 11)),
+      ],
+    );
+  }
+}
+
+class _SectionHeader extends StatelessWidget {
+  const _SectionHeader({required this.icon, required this.title});
+  final IconData icon;
+  final String title;
+
+  @override
+  Widget build(BuildContext context) {
+    final ScannerPalette palette = context.scannerPalette;
+    return Row(
+      children: <Widget>[
+        Icon(icon, size: 16, color: palette.primary),
+        const SizedBox(width: 8),
+        Text(title, style: Theme.of(context).textTheme.titleMedium),
+      ],
+    );
+  }
+}
+
+class _MiniButton extends StatelessWidget {
+  const _MiniButton({required this.label, this.onTap});
+  final String label;
+  final VoidCallback? onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final bool enabled = onTap != null;
+    final ScannerPalette palette = context.scannerPalette;
+    return GestureDetector(
+      onTap: onTap,
+      child: AnimatedContainer(
+        duration: const Duration(milliseconds: 150),
+        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+        decoration: BoxDecoration(
+          color: enabled ? palette.elevatedSurface : palette.canvas,
+          borderRadius: BorderRadius.circular(8),
+          border: Border.all(color: enabled ? palette.border : palette.border.withValues(alpha: 0.3)),
+        ),
+        child: Text(
+          label,
+          style: TextStyle(
+            color: enabled ? palette.onSurface : palette.onSurfaceDim.withValues(alpha: 0.5),
+            fontSize: 12,
+            fontWeight: FontWeight.w500,
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+// ══════════════════════════════════════════════════════════════════════════════
+//  LivePreviewScreen — full-screen native camera preview
+// ══════════════════════════════════════════════════════════════════════════════
+
 class LivePreviewScreen extends StatefulWidget {
   const LivePreviewScreen({
     super.key,
     required this.cameraService,
     required this.baseUrl,
   });
-
   final CameraControllerService cameraService;
   final String baseUrl;
 
@@ -1195,15 +1039,11 @@ class _LivePreviewScreenState extends State<LivePreviewScreen> {
   }
 
   Future<void> _setZoom(double value) async {
-    try {
-      await widget.cameraService.setZoomWithFallback(value);
-    } catch (_) {}
+    try { await widget.cameraService.setZoomWithFallback(value); } catch (_) {}
   }
 
   Future<void> _runAfOnce() async {
-    try {
-      await widget.cameraService.autoFocusOnce();
-    } catch (_) {}
+    try { await widget.cameraService.autoFocusOnce(); } catch (_) {}
   }
 
   @override
@@ -1212,119 +1052,112 @@ class _LivePreviewScreenState extends State<LivePreviewScreen> {
       animation: widget.cameraService,
       builder: (BuildContext context, Widget? child) {
         final camera = widget.cameraService;
-        final focusDistance = camera.focusDistance;
-        final focusState = camera.focusState;
-
-        if (!_zoomDragging) {
-          _pendingZoom = camera.currentZoom;
-        }
+        final ScannerPalette palette = context.scannerPalette;
+        if (!_zoomDragging) _pendingZoom = camera.currentZoom;
 
         return Scaffold(
+          backgroundColor: Theme.of(context).scaffoldBackgroundColor,
           appBar: AppBar(
             title: const Text('Live Preview'),
-            actions: <Widget>[
-              Padding(
-                padding: const EdgeInsets.symmetric(horizontal: 12),
-                child: Center(
-                  child: Text(
-                    widget.baseUrl,
-                    style: Theme.of(context).textTheme.bodySmall,
-                  ),
-                ),
-              ),
-            ],
+            elevation: 0,
           ),
           body: Stack(
             children: <Widget>[
+              // Native preview
               Positioned.fill(
                 child: Platform.isAndroid
-                    ? const AndroidView(
-                        viewType: 'scanner_camera_native_preview',
-                      )
-                    : const Center(
-                        child: Text('Native live preview is available on Android.'),
-                      ),
+                    ? const AndroidView(viewType: 'scanner_camera_native_preview')
+                    : const Center(child: Text('Preview available on Android.', style: TextStyle(color: Colors.white54))),
               ),
+              // Info overlay
               Positioned(
                 left: 12,
                 top: 12,
-                child: Card(
-                  color: Colors.black54,
-                  child: Padding(
-                    padding: const EdgeInsets.all(10),
-                    child: DefaultTextStyle(
-                      style: const TextStyle(color: Colors.white),
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: <Widget>[
-                          Text('Focus: $focusState'),
-                          Text(
-                            'Focus distance: ${focusDistance == null ? '-' : focusDistance.toStringAsFixed(4)}',
-                          ),
-                          Text('Zoom: ${camera.currentZoom.toStringAsFixed(2)}x'),
-                        ],
+                child: Container(
+                  padding: const EdgeInsets.all(10),
+                  decoration: BoxDecoration(
+                    color: palette.previewOverlay,
+                    borderRadius: BorderRadius.circular(10),
+                    border: Border.all(color: palette.border.withValues(alpha: 0.7)),
+                  ),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: <Widget>[
+                      Text('Focus: ${camera.focusState}', style: TextStyle(color: palette.onSurface, fontSize: 12)),
+                      Text(
+                        'Dist: ${camera.focusDistance == null ? '-' : camera.focusDistance!.toStringAsFixed(4)}',
+                        style: TextStyle(color: palette.onSurface, fontSize: 12),
                       ),
-                    ),
+                      Text(
+                        'Zoom: ${camera.currentZoom.toStringAsFixed(2)}x',
+                        style: TextStyle(color: palette.onSurface, fontSize: 12),
+                      ),
+                    ],
                   ),
                 ),
               ),
+              // Bottom controls
               Positioned(
-                left: 12,
-                right: 12,
-                bottom: 12,
-                child: Card(
-                  color: Colors.black87,
-                  child: Padding(
-                    padding: const EdgeInsets.all(12),
-                    child: Column(
-                      children: <Widget>[
-                        Wrap(
-                          spacing: 12,
-                          runSpacing: 8,
-                          children: <Widget>[
-                            ElevatedButton(
-                              onPressed: _runAfOnce,
-                              child: const Text('AF Once'),
-                            ),
-                          ],
-                        ),
-                        const SizedBox(height: 10),
-                        Row(
-                          children: <Widget>[
-                            const Text('Zoom', style: TextStyle(color: Colors.white)),
-                            Expanded(
+                left: 0,
+                right: 0,
+                bottom: 0,
+                child: Container(
+                  padding: const EdgeInsets.fromLTRB(16, 12, 16, 24),
+                  decoration: BoxDecoration(
+                    gradient: LinearGradient(
+                      begin: Alignment.topCenter,
+                      end: Alignment.bottomCenter,
+                      colors: <Color>[Colors.transparent, palette.previewOverlay.withValues(alpha: 0.96)],
+                    ),
+                  ),
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: <Widget>[
+                      // Zoom slider
+                      Row(
+                        children: <Widget>[
+                          Text('Zoom', style: TextStyle(color: palette.onSurfaceDim, fontSize: 12)),
+                          Expanded(
+                            child: SliderTheme(
+                              data: SliderTheme.of(context).copyWith(
+                                trackHeight: 2,
+                                thumbShape: const RoundSliderThumbShape(enabledThumbRadius: 6),
+                                activeTrackColor: palette.primary,
+                                inactiveTrackColor: palette.border,
+                                thumbColor: palette.primary,
+                              ),
                               child: Slider(
-                                value: (_pendingZoom ?? camera.currentZoom)
-                                    .clamp(camera.minZoom, camera.maxZoom),
+                                value: (_pendingZoom ?? camera.currentZoom).clamp(camera.minZoom, camera.maxZoom),
                                 min: camera.minZoom,
                                 max: camera.maxZoom,
-                                divisions: 100,
-                                onChangeStart: (_) {
-                                  setState(() {
-                                    _zoomDragging = true;
-                                  });
-                                },
-                                onChanged: (double value) {
-                                  setState(() {
-                                    _pendingZoom = value;
-                                  });
-                                },
-                                onChangeEnd: (double value) async {
-                                  setState(() {
-                                    _zoomDragging = false;
-                                  });
-                                  await _setZoom(value);
+                                onChangeStart: (_) => setState(() => _zoomDragging = true),
+                                onChanged: (double v) => setState(() => _pendingZoom = v),
+                                onChangeEnd: (double v) async {
+                                  setState(() => _zoomDragging = false);
+                                  await _setZoom(v);
                                 },
                               ),
                             ),
-                            Text(
-                              (_pendingZoom ?? camera.currentZoom).toStringAsFixed(2),
-                              style: const TextStyle(color: Colors.white),
-                            ),
-                          ],
+                          ),
+                          Text(
+                            (_pendingZoom ?? camera.currentZoom).toStringAsFixed(1),
+                            style: TextStyle(color: palette.onSurface, fontSize: 12, fontWeight: FontWeight.w600),
+                          ),
+                        ],
+                      ),
+                      const SizedBox(height: 8),
+                      // AF button
+                      FilledButton.icon(
+                        onPressed: _runAfOnce,
+                        icon: const Icon(Icons.center_focus_strong_rounded, size: 16),
+                        label: const Text('AF Once'),
+                        style: FilledButton.styleFrom(
+                          backgroundColor: palette.cardSurface.withValues(alpha: 0.92),
+                          foregroundColor: palette.onSurface,
+                          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
                         ),
-                      ],
-                    ),
+                      ),
+                    ],
                   ),
                 ),
               ),

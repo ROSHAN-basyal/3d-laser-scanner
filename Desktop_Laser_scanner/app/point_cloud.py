@@ -148,6 +148,11 @@ class PointCloudOptions:
     background_voxel_mm: float = 2.2
     background_min_points_per_voxel: int = 2
     background_min_neighbor_voxels: int = 1
+    enable_profile_registration_refine: bool = True
+    registration_window_frames: int = 3
+    registration_max_points_per_frame: int = 144
+    registration_search_factor: float = 2.5
+    registration_min_improvement_mm: float = 0.25
 
 
 @dataclass
@@ -527,17 +532,17 @@ def _write_intensity_difference_images(base_dir: Path, base_name: str, debug: di
 def _resolve_worker_count(total_frames: int, requested: int) -> int:
     if total_frames <= 1:
         return 1
-    hard_cap = 2
+    hard_cap = 4
     env_cap = os.getenv("LSC_PC_MAX_WORKERS", "").strip()
     if env_cap:
         try:
             hard_cap = max(1, int(env_cap))
         except Exception:  # noqa: BLE001
-            hard_cap = 2
+            hard_cap = 4
     if int(requested) > 0:
         return max(1, min(int(requested), total_frames, hard_cap))
     cpu = os.cpu_count() or 4
-    auto_workers = 2
+    auto_workers = min(4, max(1, cpu))
     auto_workers = min(auto_workers, hard_cap)
     return max(1, min(total_frames, auto_workers))
 
@@ -691,6 +696,7 @@ def _process_scan_frame(
         "order": idx,
         "status": "ok",
         "points_world": points_world,
+        "angle_deg": float(theta_deg),
         "report": {
             "frame_index": frame_index,
             "status": "ok",
@@ -698,6 +704,7 @@ def _process_scan_frame(
             "metrics": metrics,
             "on_image": str(on_path.name),
             "off_image": str(off_path.name) if off_path is not None else "",
+            "angle_deg": float(theta_deg),
         },
     }
 
@@ -846,6 +853,14 @@ def generate_point_cloud(
                         next_idx += 1
 
     ordered_results.sort(key=lambda row: int(row.get("order", 0)))
+    registration_info: dict[str, Any] = {"enabled": False, "applied_frames": 0}
+    if bool(getattr(options, "enable_profile_registration_refine", True)):
+        ordered_results, registration_info = _refine_profile_registration(
+            ordered_results=ordered_results,
+            axis_point=axis_point,
+            axis_dir=axis_dir,
+            options=options,
+        )
     for row in ordered_results:
         report_row = row.get("report")
         if isinstance(report_row, dict):
@@ -900,6 +915,8 @@ def generate_point_cloud(
         shutil.rmtree(temp_dir, ignore_errors=True)
         return PointCloudResult(False, "All points removed by filtering.")
 
+    axis_consistency = _axis_consistency_metrics(points, axis_point, axis_dir)
+
     ply_path = outputs_dir / "point_cloud.ply"
     xyz_path = outputs_dir / "point_cloud.xyz"
     report_path = outputs_dir / "report.json"
@@ -937,6 +954,8 @@ def generate_point_cloud(
         },
         "extraction_config": extraction_cfg.to_dict(),
         "rotation_direction_flipped": bool(options.flip_rotation_direction),
+        "registration_refinement": registration_info,
+        "axis_consistency": axis_consistency,
         "frame_reports": frame_reports,
     }
     report_path.write_text(json.dumps(report, indent=2), encoding="utf-8")
@@ -956,6 +975,212 @@ def generate_point_cloud(
         shutil.move(str(temp_dir), str(final_dir))
 
     return PointCloudResult(True, "Point cloud generated successfully.", outputs_dir=final_dir, report=report)
+
+
+def _sample_points_uniform(points: np.ndarray, max_points: int) -> np.ndarray:
+    if points.size == 0 or points.shape[0] <= max_points:
+        return points
+    count = max(8, int(max_points))
+    idx = np.linspace(0, points.shape[0] - 1, num=count, dtype=np.int32)
+    return points[idx]
+
+
+def _nn_trimmed_cost(src: np.ndarray, ref: np.ndarray) -> float:
+    if src.size == 0 or ref.size == 0:
+        return float("inf")
+    mins: list[np.ndarray] = []
+    chunk = 48
+    for start in range(0, src.shape[0], chunk):
+        block = src[start : start + chunk]
+        diff = block[:, None, :] - ref[None, :, :]
+        dist2 = np.sum(diff * diff, axis=2)
+        mins.append(np.sqrt(np.min(dist2, axis=1)))
+    if not mins:
+        return float("inf")
+    nn = np.concatenate(mins, axis=0)
+    if nn.size == 0:
+        return float("inf")
+    cutoff = float(np.percentile(nn, 85.0))
+    kept = nn[nn <= cutoff]
+    if kept.size == 0:
+        kept = nn
+    return float(np.mean(kept))
+
+
+def _search_registration_delta_deg(
+    *,
+    points_world: np.ndarray,
+    ref_points: np.ndarray,
+    axis_point: np.ndarray,
+    axis_dir: np.ndarray,
+    search_deg: float,
+) -> tuple[float, float, float]:
+    sampled = _sample_points_uniform(points_world, 96)
+    baseline = _nn_trimmed_cost(sampled, ref_points)
+    best_deg = 0.0
+    best_cost = baseline
+    if not math.isfinite(baseline):
+        return 0.0, baseline, baseline
+
+    def _eval(delta_deg: float) -> float:
+        rotated = _rotate_about_axis_points(sampled, axis_point, axis_dir, math.radians(delta_deg))
+        return _nn_trimmed_cost(rotated, ref_points)
+
+    coarse = np.linspace(-search_deg, search_deg, num=11, dtype=np.float64)
+    for delta in coarse:
+        cost = _eval(float(delta))
+        if cost < best_cost:
+            best_cost = cost
+            best_deg = float(delta)
+
+    fine_span = max(0.12, search_deg * 0.32)
+    fine = np.linspace(best_deg - fine_span, best_deg + fine_span, num=9, dtype=np.float64)
+    for delta in fine:
+        cost = _eval(float(delta))
+        if cost < best_cost:
+            best_cost = cost
+            best_deg = float(delta)
+
+    ultra_span = max(0.04, fine_span * 0.35)
+    ultra = np.linspace(best_deg - ultra_span, best_deg + ultra_span, num=7, dtype=np.float64)
+    for delta in ultra:
+        cost = _eval(float(delta))
+        if cost < best_cost:
+            best_cost = cost
+            best_deg = float(delta)
+
+    return float(best_deg), float(baseline), float(best_cost)
+
+
+def _refine_profile_registration(
+    *,
+    ordered_results: list[dict[str, Any]],
+    axis_point: np.ndarray,
+    axis_dir: np.ndarray,
+    options: PointCloudOptions,
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    ok_rows = [row for row in ordered_results if row.get("status") == "ok" and isinstance(row.get("points_world"), np.ndarray)]
+    if len(ok_rows) < 2:
+        return ordered_results, {"enabled": True, "status": "insufficient_frames", "applied_frames": 0}
+
+    angle_steps: list[float] = []
+    prev_angle: Optional[float] = None
+    for row in ok_rows:
+        angle = float(row.get("angle_deg", ((row.get("report") or {}).get("angle_deg", 0.0)) or 0.0))
+        if prev_angle is not None:
+            delta = abs(angle - prev_angle)
+            if delta > 1e-6:
+                angle_steps.append(delta)
+        prev_angle = angle
+    nominal_step_deg = float(np.median(angle_steps)) if angle_steps else 0.45
+    search_deg = max(0.35, nominal_step_deg * max(1.25, float(getattr(options, "registration_search_factor", 2.5))))
+    frame_window = max(1, int(getattr(options, "registration_window_frames", 3) or 3))
+    max_points = max(32, int(getattr(options, "registration_max_points_per_frame", 144) or 144))
+    min_improvement = max(0.05, float(getattr(options, "registration_min_improvement_mm", 0.25) or 0.25))
+
+    reference_bank: list[np.ndarray] = []
+    applied = 0
+    skipped = 0
+    total_delta = 0.0
+    max_abs_delta = 0.0
+
+    for row in ordered_results:
+        points = row.get("points_world")
+        if row.get("status") != "ok" or not isinstance(points, np.ndarray) or points.size == 0:
+            continue
+        sampled_current = _sample_points_uniform(points, max_points)
+        report = row.get("report")
+        if not isinstance(report, dict):
+            report = {}
+            row["report"] = report
+
+        if not reference_bank:
+            report["registration_refinement"] = {
+                "status": "seed_frame",
+                "delta_deg": 0.0,
+            }
+            reference_bank.append(sampled_current)
+            continue
+
+        ref_points = np.vstack(reference_bank)
+        best_deg, baseline_cost, refined_cost = _search_registration_delta_deg(
+            points_world=sampled_current,
+            ref_points=ref_points,
+            axis_point=axis_point,
+            axis_dir=axis_dir,
+            search_deg=search_deg,
+        )
+        improvement = baseline_cost - refined_cost
+        apply_delta = math.isfinite(refined_cost) and (improvement >= min_improvement) and (abs(best_deg) > 1e-4)
+        if apply_delta:
+            row["points_world"] = _rotate_about_axis_points(points, axis_point, axis_dir, math.radians(best_deg))
+            sampled_current = _rotate_about_axis_points(sampled_current, axis_point, axis_dir, math.radians(best_deg))
+            applied += 1
+            total_delta += best_deg
+            max_abs_delta = max(max_abs_delta, abs(best_deg))
+            status = "applied"
+        else:
+            skipped += 1
+            best_deg = 0.0
+            refined_cost = baseline_cost
+            status = "skipped"
+
+        report["registration_refinement"] = {
+            "status": status,
+            "delta_deg": float(best_deg),
+            "baseline_cost_mm": float(baseline_cost) if math.isfinite(baseline_cost) else None,
+            "refined_cost_mm": float(refined_cost) if math.isfinite(refined_cost) else None,
+            "improvement_mm": float(improvement) if math.isfinite(improvement) else None,
+            "search_deg": float(search_deg),
+        }
+        reference_bank.append(sampled_current)
+        if len(reference_bank) > frame_window:
+            reference_bank.pop(0)
+
+    info = {
+        "enabled": True,
+        "status": "ok",
+        "nominal_step_deg": float(nominal_step_deg),
+        "search_deg": float(search_deg),
+        "window_frames": int(frame_window),
+        "max_points_per_frame": int(max_points),
+        "applied_frames": int(applied),
+        "skipped_frames": int(skipped),
+        "mean_applied_delta_deg": float(total_delta / applied) if applied else 0.0,
+        "max_abs_applied_delta_deg": float(max_abs_delta),
+    }
+    return ordered_results, info
+
+
+def _axis_consistency_metrics(points: np.ndarray, axis_point: np.ndarray, axis_dir: np.ndarray) -> dict[str, Any]:
+    if points.size == 0:
+        return {"status": "empty"}
+    axis_u = axis_dir / max(np.linalg.norm(axis_dir), 1e-12)
+    vec = points - axis_point[None, :]
+    proj = np.sum(vec * axis_u[None, :], axis=1)
+    closest = axis_point[None, :] + proj[:, None] * axis_u[None, :]
+    radial = np.linalg.norm(points - closest, axis=1)
+    if radial.size < 8:
+        return {"status": "insufficient_points"}
+    design = np.column_stack([proj, np.ones_like(proj)])
+    slope, intercept = np.linalg.lstsq(design, radial, rcond=None)[0]
+    corr = np.corrcoef(proj, radial)[0, 1] if radial.size >= 3 else float("nan")
+    suspicious = abs(float(slope)) >= 0.18
+    return {
+        "status": "ok",
+        "radius_mm_percentiles": [float(v) for v in np.percentile(radial, [1.0, 50.0, 99.0])],
+        "axis_coord_mm_percentiles": [float(v) for v in np.percentile(proj, [1.0, 50.0, 99.0])],
+        "radius_vs_axis_slope_mm_per_mm": float(slope),
+        "radius_vs_axis_intercept_mm": float(intercept),
+        "radius_vs_axis_corr": float(corr) if math.isfinite(float(corr)) else None,
+        "suspicious_conical_bias": bool(suspicious),
+        "warning": (
+            "Radius changes strongly along the fitted axis; check axis calibration, rotation direction, "
+            "motor angle accuracy, and stripe registration."
+            if suspicious
+            else ""
+        ),
+    }
 
 
 def _resolve_rel_or_name(images_dir: Path, value: str) -> Optional[Path]:

@@ -51,8 +51,11 @@ class NativeCameraBridge {
     return _toStringMap(raw);
   }
 
-  Future<void> autoFocusOnce() async {
-    await _channel.invokeMethod<dynamic>('autoFocusOnce');
+  Future<void> autoFocusOnce({double x = 0.5, double y = 0.5}) async {
+    await _channel.invokeMethod<dynamic>('autoFocusOnce', <String, dynamic>{
+      'x': x,
+      'y': y,
+    });
   }
 
   Future<Map<String, dynamic>> captureOpticsProfile() async {

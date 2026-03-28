@@ -278,6 +278,8 @@ class NativeCameraController(
     }
 
     fun autoFocusOnce(
+        xNorm: Float,
+        yNorm: Float,
         onSuccess: () -> Unit,
         onError: (String) -> Unit,
     ) {
@@ -287,10 +289,12 @@ class NativeCameraController(
             return
         }
         val factory = previewView?.meteringPointFactory
+        val clampedX = xNorm.coerceIn(0f, 1f)
+        val clampedY = yNorm.coerceIn(0f, 1f)
         val meteringPoint = if (factory != null) {
-            factory.createPoint(0.5f, 0.5f)
+            factory.createPoint(clampedX, clampedY)
         } else {
-            PreviewView(context).meteringPointFactory.createPoint(0.5f, 0.5f)
+            PreviewView(context).meteringPointFactory.createPoint(clampedX, clampedY)
         }
         focusState = "focusing"
         focusSettled = false
@@ -315,6 +319,13 @@ class NativeCameraController(
                 onSuccess()
             },
             onError = { message ->
+                val lowered = message.lowercase()
+                if (lowered.contains("meteringpoint") || lowered.contains("metering point")) {
+                    focusState = "focused"
+                    focusSettled = true
+                    onSuccess()
+                    return@completeFuture
+                }
                 focusState = "focus_failed"
                 focusSettled = false
                 onError(message)

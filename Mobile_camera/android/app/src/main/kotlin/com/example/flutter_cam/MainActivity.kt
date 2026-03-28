@@ -67,6 +67,8 @@ class MainActivity : FlutterFragmentActivity() {
             )
 
             "autoFocusOnce" -> nativeCameraController.autoFocusOnce(
+                xNorm = (call.argument<Number>("x") ?: 0.5).toFloat(),
+                yNorm = (call.argument<Number>("y") ?: 0.5).toFloat(),
                 onSuccess = { result.success(null) },
                 onError = { message -> result.error("focus", message, null) },
             )

@@ -18,10 +18,14 @@ from .laser_segmentation import (
     extract_horus_calibration_centerline,
     load_spectrum_dial,
 )
+from .point_cloud import StripeExtractionConfig, _compute_intensity_difference_roi
 
 
 class CalibrationState:
     IDLE = "IDLE"
+    CAPTURE_FOCUS_REFERENCE = "CAPTURE_FOCUS_REFERENCE"
+    CAPTURE_SHARED = "CAPTURE_SHARED"
+    RUN_SHARED_CAL = "RUN_SHARED_CAL"
     CAPTURE_CAMERA = "CAPTURE_CAMERA"
     RUN_CAMERA_CAL = "RUN_CAMERA_CAL"
     CAPTURE_LASER = "CAPTURE_LASER"
@@ -76,13 +80,17 @@ class FullCalibrationManager:
         self.raw_images_root: Optional[Path] = None
         self.annotated_root: Optional[Path] = None
         self.output_root: Optional[Path] = None
+        self.camera_axis_output_dir: Optional[Path] = None
         self.laser_debug_dir: Optional[Path] = None
+        self.laser_intensity_diff_dir: Optional[Path] = None
+        self.laser_line_output_dir: Optional[Path] = None
         self.laser_line_stripped_dir: Optional[Path] = None
         self.laser_line_only_dir: Optional[Path] = None
         self.laser_mask_dir: Optional[Path] = None
         self.laser_overlay_dir: Optional[Path] = None
         self.output_tmp_root: Optional[Path] = None
         self.logs_dir: Optional[Path] = None
+        self.focus_reference_dir: Optional[Path] = None
         self.camera_images_dir: Optional[Path] = None
         self.laser_images_dir: Optional[Path] = None
         self.axis_images_dir: Optional[Path] = None
@@ -90,6 +98,9 @@ class FullCalibrationManager:
         self.laser_annotated_dir: Optional[Path] = None
         self.axis_annotated_dir: Optional[Path] = None
         self.detect_log_path: Optional[Path] = None
+        self.focus_reference_image_path: Optional[Path] = None
+        self.shared_pairs: list[dict[str, Any]] = []
+        self.validation_dirty = False
 
         self.session_id = ""
         self.session_name = ""
@@ -153,6 +164,10 @@ class FullCalibrationManager:
         return self._axis_invalid
 
     @property
+    def shared_pose_count(self) -> int:
+        return len(self.shared_pairs)
+
+    @property
     def has_active_session(self) -> bool:
         return self.working_root is not None and self.state != CalibrationState.IDLE
 
@@ -214,34 +229,38 @@ class FullCalibrationManager:
         self.raw_images_root = self.working_root / "raw_images"
         self.output_root = self.working_root / "output"
         self.output_tmp_root = self.working_root / "output__tmp"
-        self.laser_debug_dir = self.output_root / "Laser_calibration_output_Images"
-        self.laser_line_stripped_dir = self.laser_debug_dir / "Line_Stripped_images"
-        self.laser_line_only_dir = self.laser_debug_dir / "Line_Only_images"
-        self.laser_mask_dir = self.laser_debug_dir / "Line_Masks"
-        self.laser_overlay_dir = self.laser_debug_dir / "Line_Overlay_images"
-        self.annotated_root = self.output_root / "annotated"
+        self.camera_axis_output_dir = self.output_root / "Camera_And_Axis_output_images"
+        self.annotated_root = self.camera_axis_output_dir
+        self.laser_debug_dir = self.output_root / "Laser_calbration_output_images"
+        self.laser_intensity_diff_dir = self.laser_debug_dir / "intensity_diff"
+        self.laser_line_output_dir = self.laser_debug_dir / "laser_line_output"
+        self.laser_line_stripped_dir = None
+        self.laser_line_only_dir = self.laser_intensity_diff_dir
+        self.laser_mask_dir = None
+        self.laser_overlay_dir = self.laser_line_output_dir
         self.logs_dir = self.working_root / "logs"
+        self.focus_reference_dir = self.raw_images_root / "focus_reference"
         self.camera_images_dir = self.raw_images_root / "camera"
         self.laser_images_dir = self.raw_images_root / "laser"
         self.axis_images_dir = self.raw_images_root / "axis"
-        self.camera_annotated_dir = self.annotated_root / "camera"
-        self.laser_annotated_dir = self.annotated_root / "laser"
-        self.axis_annotated_dir = self.annotated_root / "axis"
+        self.camera_annotated_dir = self.camera_axis_output_dir
+        self.laser_annotated_dir = self.laser_line_output_dir
+        self.axis_annotated_dir = self.camera_axis_output_dir
         self.detect_log_path = self.logs_dir / "detect_log.csv"
 
         for path in (
+            self.focus_reference_dir,
             self.camera_images_dir,
             self.laser_images_dir,
             self.axis_images_dir,
+            self.camera_axis_output_dir,
             self.camera_annotated_dir,
             self.laser_annotated_dir,
             self.axis_annotated_dir,
             self.output_root,
             self.laser_debug_dir,
-            self.laser_line_stripped_dir,
-            self.laser_line_only_dir,
-            self.laser_mask_dir,
-            self.laser_overlay_dir,
+            self.laser_intensity_diff_dir,
+            self.laser_line_output_dir,
             self.logs_dir,
         ):
             path.mkdir(parents=True, exist_ok=True)
@@ -250,11 +269,14 @@ class FullCalibrationManager:
             writer = csv.writer(handle)
             writer.writerow(["phase", "filename", "accepted", "note"])
 
-        self.state = CalibrationState.CAPTURE_CAMERA
+        self.state = CalibrationState.CAPTURE_FOCUS_REFERENCE
         return self.working_root
 
     def abort_capture(self) -> OperationResult:
         if self.state in {
+            CalibrationState.CAPTURE_FOCUS_REFERENCE,
+            CalibrationState.CAPTURE_SHARED,
+            CalibrationState.RUN_SHARED_CAL,
             CalibrationState.CAPTURE_CAMERA,
             CalibrationState.RUN_CAMERA_CAL,
             CalibrationState.CAPTURE_LASER,
@@ -265,6 +287,557 @@ class FullCalibrationManager:
             self.state = CalibrationState.IDLE
             return OperationResult(True, "Calibration session aborted.")
         return OperationResult(False, "Nothing to abort.")
+
+    def capture_focus_reference(self, frame: np.ndarray) -> CaptureResult:
+        annotated = frame.copy()
+        cv2.putText(
+            annotated,
+            "Focus reference",
+            (20, 40),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.9,
+            (20, 200, 30),
+            2,
+            cv2.LINE_AA,
+        )
+        with self._lock:
+            if self.state != CalibrationState.CAPTURE_FOCUS_REFERENCE:
+                return CaptureResult(False, "Focus reference step is not active.", phase="focus_reference")
+            if self.focus_reference_dir is None:
+                return CaptureResult(False, "Calibration session not initialized.", phase="focus_reference")
+            try:
+                self._check_pending_write_errors()
+            except Exception as exc:  # noqa: BLE001
+                return CaptureResult(False, f"Background calibration write failed: {exc}", phase="focus_reference")
+            image_path = self.focus_reference_dir / "focus_reference.png"
+            annotated_path = self.output_root / "focus_reference.png" if self.output_root is not None else None
+            self.focus_reference_image_path = image_path
+            self.state = CalibrationState.CAPTURE_SHARED
+
+        if annotated_path is not None:
+            self._submit_capture_write(
+                self._persist_capture_assets,
+                image_path,
+                frame.copy(),
+                annotated_path,
+                annotated,
+            )
+        return CaptureResult(
+            True,
+            "Focus reference saved. Capture paired laser-off / laser-on images for each board pose.",
+            accepted=True,
+            phase="focus_reference",
+            image_path=image_path,
+            annotated_path=annotated_path,
+        )
+
+    def capture_shared_pose_pair(
+        self,
+        laser_off_frame: np.ndarray,
+        laser_on_frame: np.ndarray,
+    ) -> CaptureResult:
+        with self._lock:
+            if self.state != CalibrationState.CAPTURE_SHARED:
+                return CaptureResult(False, "Shared calibration capture is not active.", phase="shared")
+            if (
+                self.camera_images_dir is None
+                or self.laser_images_dir is None
+                or self.axis_images_dir is None
+                or self.camera_annotated_dir is None
+                or self.laser_annotated_dir is None
+                or self.axis_annotated_dir is None
+            ):
+                return CaptureResult(False, "Calibration session not initialized.", phase="shared")
+            try:
+                self._check_pending_write_errors()
+            except Exception as exc:  # noqa: BLE001
+                return CaptureResult(False, f"Background calibration write failed: {exc}", phase="shared")
+
+            pose_idx = self._camera_index
+            off_name = f"pose_{pose_idx:04d}_off.png"
+            on_name = f"pose_{pose_idx:04d}_on.png"
+            self._camera_index += 1
+            self._laser_index += 1
+            self._axis_index += 1
+            off_image_path = self.camera_images_dir / off_name
+            off_axis_path = self.axis_images_dir / off_name
+            on_image_path = self.laser_images_dir / on_name
+            off_annotated_path = self.camera_annotated_dir / f"{Path(off_name).stem}_annotated.png"
+            off_axis_annotated_path = self.axis_annotated_dir / f"{Path(off_name).stem}_annotated.png"
+            on_annotated_path = self.laser_annotated_dir / f"{Path(on_name).stem}_annotated.png"
+            self.validation_dirty = True
+            self.shared_pairs.append(
+                {
+                    "pose_index": int(pose_idx),
+                    "laser_off_filename": off_name,
+                    "laser_on_filename": on_name,
+                    "checkerboard_valid": None,
+                    "laser_valid": None,
+                }
+            )
+        annotated_off = laser_off_frame.copy()
+        annotated_on = laser_on_frame.copy()
+        cv2.putText(
+            annotated_off,
+            f"Pose {pose_idx + 1} | Laser OFF | Validation pending",
+            (20, 40),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.8,
+            (20, 200, 30),
+            2,
+            cv2.LINE_AA,
+        )
+        cv2.putText(
+            annotated_on,
+            f"Pose {pose_idx + 1} | Laser ON | Validation pending",
+            (20, 40),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.8,
+            (20, 200, 30),
+            2,
+            cv2.LINE_AA,
+        )
+        with self._lock:
+            self._submit_capture_write(
+                self._persist_capture_assets,
+                off_image_path,
+                laser_off_frame.copy(),
+                off_annotated_path,
+                annotated_off.copy(),
+            )
+            self._submit_capture_write(
+                self._persist_capture_assets,
+                off_axis_path,
+                laser_off_frame.copy(),
+                off_axis_annotated_path,
+                annotated_off.copy(),
+            )
+            self._submit_capture_write(
+                self._persist_capture_assets,
+                on_image_path,
+                laser_on_frame.copy(),
+                on_annotated_path,
+                annotated_on.copy(),
+            )
+
+        message = (
+            f"Shared pose {pose_idx + 1} captured and saved. "
+            "Validation is deferred until Process Calibration."
+        )
+        return CaptureResult(
+            True,
+            message,
+            accepted=True,
+            phase="shared",
+            image_path=off_image_path,
+            annotated_path=off_annotated_path,
+        )
+
+    def run_shared_calibration(self) -> OperationResult:
+        if self.state not in {CalibrationState.CAPTURE_SHARED, CalibrationState.RUN_SHARED_CAL}:
+            return OperationResult(False, "Shared calibration capture is not ready to process.")
+        if self.shared_pose_count <= 0:
+            return OperationResult(False, "Capture at least one shared pose before processing calibration.")
+        self.state = CalibrationState.RUN_SHARED_CAL
+        batch_result = self._process_shared_raw_images()
+        if not batch_result.success:
+            self.state = CalibrationState.CAPTURE_SHARED
+            return batch_result
+        self.state = CalibrationState.RUN_CAMERA_CAL
+        cam_result = self.run_camera_calibration()
+        if not cam_result.success:
+            self.state = CalibrationState.CAPTURE_SHARED
+            return cam_result
+        self.state = CalibrationState.RUN_LASER_CAL
+        laser_result = self.run_laser_calibration()
+        if not laser_result.success:
+            self.state = CalibrationState.CAPTURE_SHARED
+            return laser_result
+        self.state = CalibrationState.RUN_AXIS_CAL
+        return self.run_axis_calibration()
+
+    def _process_shared_raw_images(self) -> OperationResult:
+        if (
+            self.camera_images_dir is None
+            or self.laser_images_dir is None
+            or self.axis_images_dir is None
+            or self.camera_annotated_dir is None
+            or self.laser_annotated_dir is None
+            or self.axis_annotated_dir is None
+        ):
+            return OperationResult(False, "Calibration session paths are not initialized.")
+        try:
+            self._flush_pending_writes()
+        except Exception as exc:  # noqa: BLE001
+            return OperationResult(False, f"Pending calibration writes failed: {exc}")
+
+        self._reset_processed_results()
+        self._prepare_processing_output_dirs()
+
+        if not self.shared_pairs:
+            return OperationResult(False, "Shared capture folders are incomplete. Capture more OFF/ON poses first.")
+
+        object_points = self._build_object_points(self.inner_cols, self.inner_rows, self.square_size_mm)
+        camera_valid_names: set[str] = set()
+        laser_valid_names: set[str] = set()
+        axis_valid_names: set[str] = set()
+        for pair in self.shared_pairs:
+            off_name = str(pair.get("laser_off_filename") or "")
+            on_name = str(pair.get("laser_on_filename") or "")
+            off_path = self.camera_images_dir / off_name
+            on_path = self.laser_images_dir / on_name
+            frame_off = cv2.imread(str(off_path), cv2.IMREAD_COLOR) if off_name else None
+            frame_on = cv2.imread(str(on_path), cv2.IMREAD_COLOR) if on_name else None
+
+            found = False
+            corners = None
+            camera_note = "UNREADABLE image" if frame_off is None else "INVALID checkerboard"
+            camera_ok = False
+            camera_axis_annotated = np.zeros((480, 640, 3), dtype=np.uint8) if frame_off is None else frame_off.copy()
+            boundary_rect: Optional[tuple[int, int, int, int]] = None
+
+            if frame_off is not None:
+                found, corners, _ = self._detect_checkerboard(frame_off, (self.inner_cols, self.inner_rows))
+                camera_ok = bool(found and corners is not None)
+                camera_note = "VALID camera / axis pose" if camera_ok else "INVALID checkerboard"
+                camera_axis_annotated, boundary_rect = self._annotate_camera_axis_pose(
+                    frame_off,
+                    corners,
+                    camera_ok,
+                    camera_note,
+                )
+                if camera_ok and corners is not None:
+                    camera_valid_names.add(off_name)
+                    axis_valid_names.add(off_name)
+                    self._camera_valid.append(
+                        {
+                            "filename": off_name,
+                            "corners": corners,
+                            "object_points": object_points,
+                            "image_size": (int(frame_off.shape[1]), int(frame_off.shape[0])),
+                        }
+                    )
+                    self._axis_valid.append({"filename": off_name, "corners": corners})
+                else:
+                    self._camera_invalid += 1
+                    self._axis_invalid += 1
+            else:
+                self._camera_invalid += 1
+                self._axis_invalid += 1
+
+            self._persist_annotated_capture(self.camera_annotated_dir / off_name, camera_axis_annotated)
+            self._log_detection("camera", off_name, camera_ok, camera_note)
+            self._log_detection("axis", off_name, camera_ok, camera_note)
+
+            laser_ok = False
+            laser_note = "UNREADABLE image" if frame_on is None else "INVALID laser line"
+            diff_overlay = np.zeros_like(camera_axis_annotated)
+            laser_overlay = np.zeros_like(camera_axis_annotated) if frame_on is None else frame_on.copy()
+            stripe_points: Optional[list[tuple[float, float]]] = None
+
+            if frame_on is not None and frame_off is not None and camera_ok and corners is not None and boundary_rect is not None:
+                stripe_points, diff_overlay, laser_overlay = self._fit_straight_laser_centerline(
+                    frame_on=frame_on,
+                    frame_off=frame_off,
+                    rect=boundary_rect,
+                )
+                laser_ok = bool(stripe_points is not None and len(stripe_points) >= 20)
+                laser_note = f"VALID straight line ({len(stripe_points)} points)" if laser_ok and stripe_points is not None else "INVALID laser line"
+                laser_overlay = self._annotate_detection_result(laser_overlay, laser_note, laser_ok)
+                if laser_ok and stripe_points is not None:
+                    laser_valid_names.add(on_name)
+                    self._laser_valid.append(
+                        {
+                            "filename": on_name,
+                            "laser_off_filename": off_name,
+                            "corners": corners,
+                            "stripe_pixels": stripe_points,
+                        }
+                    )
+                else:
+                    self._laser_invalid += 1
+            else:
+                if frame_on is not None:
+                    laser_overlay = self._annotate_detection_result(laser_overlay, laser_note, False)
+                self._laser_invalid += 1
+
+            if self.laser_intensity_diff_dir is not None:
+                self._persist_annotated_capture(self.laser_intensity_diff_dir / on_name, diff_overlay)
+            self._persist_annotated_capture(self.laser_annotated_dir / on_name, laser_overlay)
+            self._log_detection("laser", on_name, laser_ok, laser_note)
+
+        for pair in self.shared_pairs:
+            off_name = str(pair.get("laser_off_filename") or "")
+            on_name = str(pair.get("laser_on_filename") or "")
+            pair["checkerboard_valid"] = off_name in camera_valid_names
+            pair["laser_valid"] = on_name in laser_valid_names
+
+        self.validation_dirty = False
+        if self.camera_valid_count < self.camera_target:
+            return OperationResult(
+                False,
+                f"Not enough valid checkerboard poses ({self.camera_valid_count}/{self.camera_target}). Capture more shared poses and reprocess.",
+            )
+        if self.laser_valid_count < self.laser_target:
+            return OperationResult(
+                False,
+                f"Not enough valid laser poses ({self.laser_valid_count}/{self.laser_target}). Capture more shared poses and reprocess.",
+            )
+        if self.axis_valid_count < max(8, self.axis_target):
+            return OperationResult(
+                False,
+                f"Not enough valid axis poses ({self.axis_valid_count}/{max(8, self.axis_target)}). Capture more shared poses and reprocess.",
+            )
+        return OperationResult(
+            True,
+            "Shared calibration captures validated successfully. Solving camera, laser, and axis calibration.",
+        )
+
+    def _reset_processed_results(self) -> None:
+        self._camera_valid = []
+        self._laser_valid = []
+        self._axis_valid = []
+        self._camera_invalid = 0
+        self._laser_invalid = 0
+        self._axis_invalid = 0
+        self.camera_solution = None
+        self.laser_solution = None
+        self.axis_solution = None
+        self.bundle_payload = None
+
+    def _prepare_processing_output_dirs(self) -> None:
+        seen: set[Path] = set()
+        for path in (
+            self.camera_axis_output_dir,
+            self.camera_annotated_dir,
+            self.laser_annotated_dir,
+            self.laser_intensity_diff_dir,
+        ):
+            if path is None:
+                continue
+            if path in seen:
+                continue
+            seen.add(path)
+            shutil.rmtree(path, ignore_errors=True)
+            path.mkdir(parents=True, exist_ok=True)
+        if self.detect_log_path is not None:
+            with self.detect_log_path.open("w", newline="", encoding="utf-8") as handle:
+                writer = csv.writer(handle)
+                writer.writerow(["phase", "filename", "accepted", "note"])
+
+    @staticmethod
+    def _list_images(path: Optional[Path]) -> list[Path]:
+        if path is None or not path.exists():
+            return []
+        files = (
+            list(path.glob("*.png"))
+            + list(path.glob("*.jpg"))
+            + list(path.glob("*.jpeg"))
+            + list(path.glob("*.PNG"))
+            + list(path.glob("*.JPG"))
+            + list(path.glob("*.JPEG"))
+        )
+        return sorted(files)
+
+    @staticmethod
+    def _boundary_rect_from_corners(corners: np.ndarray, image_shape: tuple[int, int]) -> tuple[int, int, int, int]:
+        pts = corners.astype(np.float32).reshape(-1, 2)
+        x, y, w, h = cv2.boundingRect(pts)
+        pad_x = max(12, int(round(w * 0.08)))
+        pad_y = max(12, int(round(h * 0.08)))
+        img_h, img_w = image_shape[:2]
+        x1 = max(0, int(x - pad_x))
+        y1 = max(0, int(y - pad_y))
+        x2 = min(int(img_w - 1), int(x + w + pad_x))
+        y2 = min(int(img_h - 1), int(y + h + pad_y))
+        return x1, y1, x2, y2
+
+    @staticmethod
+    def _boundary_mask(image_shape: tuple[int, int], rect: tuple[int, int, int, int]) -> np.ndarray:
+        mask = np.zeros(image_shape[:2], dtype=np.uint8)
+        x1, y1, x2, y2 = rect
+        cv2.rectangle(mask, (x1, y1), (x2, y2), 255, thickness=-1)
+        return mask
+
+    @staticmethod
+    def _draw_boundary(frame: np.ndarray, rect: tuple[int, int, int, int]) -> None:
+        x1, y1, x2, y2 = rect
+        cv2.rectangle(frame, (x1, y1), (x2, y2), (0, 255, 255), 4, cv2.LINE_AA)
+
+    def _annotate_camera_axis_pose(
+        self,
+        frame: np.ndarray,
+        corners: Optional[np.ndarray],
+        accepted: bool,
+        note: str,
+    ) -> tuple[np.ndarray, Optional[tuple[int, int, int, int]]]:
+        annotated = frame.copy()
+        rect: Optional[tuple[int, int, int, int]] = None
+        if accepted and corners is not None:
+            cv2.drawChessboardCorners(annotated, (self.inner_cols, self.inner_rows), corners, True)
+            rect = self._boundary_rect_from_corners(corners, frame.shape[:2])
+            self._draw_boundary(annotated, rect)
+        annotated = self._annotate_detection_result(annotated, note, accepted)
+        return annotated, rect
+
+    def _build_calibration_stripe_config(self) -> StripeExtractionConfig:
+        return StripeExtractionConfig(
+            threshold_scale=0.82,
+            intensity_percentile=96.0,
+            min_component_area=56,
+            dual_red_diff_min=12.0,
+            dual_ratio_min=0.05,
+            seed_dilate_px=5,
+        )
+
+    def _compute_calibration_intensity_diff(
+        self,
+        *,
+        frame_on: np.ndarray,
+        frame_off: np.ndarray,
+        rect: tuple[int, int, int, int],
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, float, np.ndarray]:
+        roi_mask = self._boundary_mask(frame_on.shape[:2], rect)
+        diff_debug = _compute_intensity_difference_roi(
+            image_bgr=frame_on,
+            roi_mask=roi_mask,
+            config=self._build_calibration_stripe_config(),
+            reference_bgr=frame_off,
+        )
+        diff_gray = diff_debug["difference_gray"]
+        diff_roi = diff_debug["difference_roi"]
+        diff_float = diff_debug["difference_float"]
+        threshold = float(diff_debug["threshold"])
+        overlay = cv2.cvtColor(diff_gray, cv2.COLOR_GRAY2BGR)
+        self._draw_boundary(overlay, rect)
+        contours, _ = cv2.findContours(diff_roi, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        if contours:
+            cv2.drawContours(overlay, contours, -1, (0, 255, 255), 2)
+        cv2.putText(
+            overlay,
+            f"Intensity diff ROI | thr={threshold:.1f}",
+            (20, 40),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.8,
+            (0, 255, 255),
+            2,
+            cv2.LINE_AA,
+        )
+        return diff_gray, diff_roi, diff_float, threshold, overlay
+
+    def _fit_straight_laser_centerline(
+        self,
+        *,
+        frame_on: np.ndarray,
+        frame_off: np.ndarray,
+        rect: tuple[int, int, int, int],
+    ) -> tuple[Optional[list[tuple[float, float]]], np.ndarray, np.ndarray]:
+        diff_gray, diff_roi, diff_float, _, diff_overlay = self._compute_calibration_intensity_diff(
+            frame_on=frame_on,
+            frame_off=frame_off,
+            rect=rect,
+        )
+        selected_mask, line_model = self._select_best_component(diff_roi, min_area=32)
+        if selected_mask is None or line_model is None:
+            fail_overlay = frame_on.copy()
+            self._draw_boundary(fail_overlay, rect)
+            cv2.putText(
+                fail_overlay,
+                "INVALID laser line",
+                (20, 40),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.9,
+                (40, 40, 220),
+                2,
+                cv2.LINE_AA,
+            )
+            return None, diff_overlay, fail_overlay
+
+        ys, xs = np.where(selected_mask > 0)
+        support = cv2.dilate(selected_mask, np.ones((7, 7), dtype=np.uint8), iterations=1)
+        points = np.column_stack((xs.astype(np.float32), ys.astype(np.float32)))
+        vx, vy, x0, y0 = cv2.fitLine(points.reshape(-1, 1, 2), cv2.DIST_L2, 0, 0.01, 0.01).reshape(4)
+        norm = max(1e-6, float(math.hypot(vx, vy)))
+        residual = np.abs((points[:, 0] - x0) * vy - (points[:, 1] - y0) * vx) / norm
+        keep = residual <= max(2.2, float(np.median(residual) * 2.4))
+        if int(np.count_nonzero(keep)) >= 12:
+            pts_keep = points[keep]
+            vx, vy, x0, y0 = cv2.fitLine(pts_keep.reshape(-1, 1, 2), cv2.DIST_L2, 0, 0.01, 0.01).reshape(4)
+
+        x1, y1, x2, y2 = rect
+        sampled: list[tuple[float, float]] = []
+        if abs(float(vx)) >= abs(float(vy)) and abs(float(vx)) > 1e-6:
+            for x in range(x1, x2 + 1):
+                y = float(y0 + ((x - x0) * (vy / vx)))
+                yi = int(round(y))
+                if yi < y1 or yi > y2:
+                    continue
+                y_lo = max(y1, yi - 3)
+                y_hi = min(y2, yi + 3)
+                if np.any(support[y_lo : y_hi + 1, max(x1, x - 1) : min(x2, x + 1) + 1] > 0):
+                    sampled.append((float(x), y))
+        elif abs(float(vy)) > 1e-6:
+            for y in range(y1, y2 + 1):
+                x = float(x0 + ((y - y0) * (vx / vy)))
+                xi = int(round(x))
+                if xi < x1 or xi > x2:
+                    continue
+                x_lo = max(x1, xi - 3)
+                x_hi = min(x2, xi + 3)
+                if np.any(support[max(y1, y - 1) : min(y2, y + 1) + 1, x_lo : x_hi + 1] > 0):
+                    sampled.append((x, float(y)))
+
+        overlay = frame_on.copy()
+        self._draw_boundary(overlay, rect)
+        contours, _ = cv2.findContours(selected_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        if contours:
+            cv2.drawContours(overlay, contours, -1, (0, 255, 255), 1)
+
+        if sampled:
+            p0 = sampled[0]
+            p1 = sampled[-1]
+            cv2.line(
+                overlay,
+                (int(round(p0[0])), int(round(p0[1]))),
+                (int(round(p1[0])), int(round(p1[1]))),
+                (0, 255, 0),
+                3,
+                cv2.LINE_AA,
+            )
+        cv2.putText(
+            overlay,
+            f"Straight laser line | pts={len(sampled)}",
+            (20, 40),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.8,
+            (0, 255, 0) if sampled else (40, 40, 220),
+            2,
+            cv2.LINE_AA,
+        )
+        return sampled if len(sampled) >= 20 else None, diff_overlay, overlay
+
+    @staticmethod
+    def _annotate_detection_result(frame: Optional[np.ndarray], note: str, accepted: bool) -> np.ndarray:
+        if frame is None:
+            annotated = np.zeros((480, 640, 3), dtype=np.uint8)
+        else:
+            annotated = frame.copy()
+        cv2.putText(
+            annotated,
+            note,
+            (20, 40),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.9,
+            (20, 200, 30) if accepted else (40, 40, 220),
+            2,
+            cv2.LINE_AA,
+        )
+        return annotated
+
+    @staticmethod
+    def _persist_annotated_capture(annotated_path: Path, annotated: np.ndarray) -> None:
+        if not cv2.imwrite(str(annotated_path), annotated):
+            raise RuntimeError(f"Failed to write annotated image: {annotated_path}")
 
     def capture_camera_frame(self, frame: np.ndarray) -> CaptureResult:
         found, corners, annotated = self._detect_checkerboard(frame, (self.inner_cols, self.inner_rows))
@@ -654,6 +1227,7 @@ class FullCalibrationManager:
 
         payload = {
             "type": "full",
+            "workflow": "shared_paired_capture",
             "calibration_session_id": self.session_id,
             "display_name": display_name.strip() or self.session_name,
             "calibration_session_name": self.session_name,
@@ -670,6 +1244,7 @@ class FullCalibrationManager:
                 "camera": [sample["filename"] for sample in self._camera_valid],
                 "laser": [sample["filename"] for sample in self._laser_valid],
                 "axis": [sample["filename"] for sample in self._axis_valid],
+                "shared_pairs": list(self.shared_pairs),
             },
             "camera": {
                 "cameraMatrix": self.camera_solution["cameraMatrix"],
@@ -707,6 +1282,7 @@ class FullCalibrationManager:
             "camera_identity": self.camera_identity,
             "camera_preset": self.camera_preset,
             "camera_lock_state": self.camera_lock_state,
+            "focus_reference_image": self.focus_reference_image_path.name if self.focus_reference_image_path is not None else None,
         }
         if isinstance(self.camera_lock_state, dict):
             device = self.camera_lock_state.get("device")
@@ -748,6 +1324,7 @@ class FullCalibrationManager:
         inner_rows: int,
         square_size_mm: float,
         laser_mode: str,
+        required_pose_count: int = 0,
         progress_cb: Optional[Any] = None,
         message_cb: Optional[Any] = None,
         cancel_token: Optional[Any] = None,
@@ -783,16 +1360,21 @@ class FullCalibrationManager:
         if self.output_tmp_root.exists():
             shutil.rmtree(self.output_tmp_root, ignore_errors=True)
         self.output_tmp_root.mkdir(parents=True, exist_ok=True)
-        self.laser_debug_dir = self.output_tmp_root / "Laser_calibration_output_Images"
-        self.laser_debug_dir.mkdir(parents=True, exist_ok=True)
-        self.laser_line_stripped_dir = self.laser_debug_dir / "Line_Stripped_images"
-        self.laser_line_only_dir = self.laser_debug_dir / "Line_Only_images"
-        self.laser_mask_dir = self.laser_debug_dir / "Line_Masks"
-        self.laser_overlay_dir = self.laser_debug_dir / "Line_Overlay_images"
-        self.laser_line_stripped_dir.mkdir(parents=True, exist_ok=True)
-        self.laser_line_only_dir.mkdir(parents=True, exist_ok=True)
-        self.laser_mask_dir.mkdir(parents=True, exist_ok=True)
-        self.laser_overlay_dir.mkdir(parents=True, exist_ok=True)
+        self.annotated_root = self.output_tmp_root / "Camera_And_Axis_output_images"
+        self.camera_axis_output_dir = self.annotated_root
+        self.camera_annotated_dir = self.annotated_root
+        self.axis_annotated_dir = self.annotated_root
+        self.laser_debug_dir = self.output_tmp_root / "Laser_calbration_output_images"
+        self.laser_intensity_diff_dir = self.laser_debug_dir / "intensity_diff"
+        self.laser_line_output_dir = self.laser_debug_dir / "laser_line_output"
+        self.laser_annotated_dir = self.laser_line_output_dir
+        self.laser_line_stripped_dir = None
+        self.laser_line_only_dir = self.laser_intensity_diff_dir
+        self.laser_mask_dir = None
+        self.laser_overlay_dir = self.laser_line_output_dir
+        self.annotated_root.mkdir(parents=True, exist_ok=True)
+        self.laser_intensity_diff_dir.mkdir(parents=True, exist_ok=True)
+        self.laser_line_output_dir.mkdir(parents=True, exist_ok=True)
 
         existing_json = session_dir / "calibration.json"
         if existing_json.exists():
@@ -839,10 +1421,10 @@ class FullCalibrationManager:
         axis_dir = _resolve_axis_dir(raw_root, axis_dir)
         axis_files = _list_images(axis_dir)
 
-        # Recompute should not enforce capture-time quotas; only mathematical minima.
-        self.camera_target = 3
-        self.laser_target = 3
-        self.axis_target = 8
+        pose_target = max(3, int(required_pose_count or 0))
+        self.camera_target = pose_target
+        self.laser_target = pose_target
+        self.axis_target = max(8, pose_target)
 
         if message_cb:
             message_cb(
@@ -856,7 +1438,6 @@ class FullCalibrationManager:
             frame = cv2.imread(str(path), cv2.IMREAD_COLOR)
             if frame is None:
                 self._camera_invalid += 1
-                self._safe_unlink(path)
                 continue
             found, corners, _ = self._detect_checkerboard(frame, (self.inner_cols, self.inner_rows))
             if found and corners is not None:
@@ -870,7 +1451,6 @@ class FullCalibrationManager:
                 )
             else:
                 self._camera_invalid += 1
-                self._safe_unlink(path)
             if progress_cb:
                 progress_cb({"idx": int(idx), "total": int(max(1, len(camera_files))), "stage": "camera"})
 
@@ -911,22 +1491,34 @@ class FullCalibrationManager:
 
         def _laser_extract_worker(path: Path) -> dict[str, Any]:
             result: dict[str, Any] = {"path": path, "accepted": False, "corners": None, "stripe_points": None}
-            frame = cv2.imread(str(path), cv2.IMREAD_COLOR)
-            if frame is None:
+            frame_on = cv2.imread(str(path), cv2.IMREAD_COLOR)
+            if frame_on is None:
                 result["reason"] = "unreadable"
                 return result
-            found, corners, _ = self._detect_checkerboard(frame, (self.inner_cols, self.inner_rows))
-            stripe_points, stripe_mask, overlay = self._extract_laser_stripe_points_robust(
-                frame,
-                corners if found else None,
+            off_name = path.name.replace("_on.", "_off.") if "_on." in path.name else ""
+            off_path = camera_dir / off_name if off_name else None
+            frame_off = cv2.imread(str(off_path), cv2.IMREAD_COLOR) if off_path is not None and off_path.exists() else None
+            if frame_off is None:
+                result["reason"] = "missing_off_pair"
+                return result
+            found, corners, _ = self._detect_checkerboard(frame_off, (self.inner_cols, self.inner_rows))
+            if not found or corners is None:
+                result["reason"] = "invalid_checkerboard"
+                return result
+            rect = self._boundary_rect_from_corners(corners, frame_off.shape[:2])
+            stripe_points, diff_overlay, overlay = self._fit_straight_laser_centerline(
+                frame_on=frame_on,
+                frame_off=frame_off,
+                rect=rect,
             )
-            accepted = bool(found and corners is not None and stripe_points is not None and len(stripe_points) > 20)
+            accepted = bool(stripe_points is not None and len(stripe_points) > 20)
             result["accepted"] = accepted
+            if self.laser_intensity_diff_dir is not None:
+                self._persist_annotated_capture(self.laser_intensity_diff_dir / path.name, diff_overlay)
+            self._persist_annotated_capture(self.laser_annotated_dir / path.name, self._annotate_detection_result(overlay, "VALID straight line" if accepted else "INVALID laser line", accepted))
             if accepted:
                 result["corners"] = corners
                 result["stripe_points"] = stripe_points
-                if stripe_mask is not None:
-                    self._save_laser_debug_image(frame, stripe_mask, overlay, Path(path.name).stem, self.laser_debug_dir)
             return result
 
         done = 0
@@ -974,7 +1566,6 @@ class FullCalibrationManager:
                         )
                     else:
                         self._laser_invalid += 1
-                        self._safe_unlink(path)
                         self._remove_laser_debug_images(Path(path.name).stem, self.laser_debug_dir)
 
                     done += 1
@@ -1000,7 +1591,6 @@ class FullCalibrationManager:
             frame = cv2.imread(str(path), cv2.IMREAD_COLOR)
             if frame is None:
                 self._axis_invalid += 1
-                self._safe_unlink(path)
                 continue
             found, corners, _ = self._detect_checkerboard(frame, (self.inner_cols, self.inner_rows))
             if found and corners is not None:
@@ -1012,7 +1602,6 @@ class FullCalibrationManager:
                 )
             else:
                 self._axis_invalid += 1
-                self._safe_unlink(path)
             if progress_cb:
                 progress_cb({"idx": int(idx), "total": int(max(1, len(axis_files))), "stage": "axis"})
 
@@ -1092,21 +1681,25 @@ class FullCalibrationManager:
         self,
         frame: np.ndarray,
         corners: Optional[np.ndarray],
+        reference_bgr: Optional[np.ndarray] = None,
     ) -> tuple[Optional[list[tuple[float, float]]], Optional[np.ndarray], Optional[np.ndarray]]:
         if corners is None:
             return None, None, None
+        work_frame = frame
+        if reference_bgr is not None and reference_bgr.shape == frame.shape:
+            work_frame = cv2.subtract(frame, reference_bgr)
         roi_mask, roi_polygon = build_pattern_roi_mask(
-            frame.shape[:2],
+            work_frame.shape[:2],
             corners,
             self.inner_cols,
             self.inner_rows,
             expand_ratio=0.08,
         )
         points_uv, mask, metrics = extract_horus_calibration_centerline(
-            frame,
+            work_frame,
             roi_mask,
             spectrum=self.spectrum_dial,
-            reference_bgr=None,
+            reference_bgr=reference_bgr,
             chessboard_corners=corners,
             inner_cols=self.inner_cols,
             inner_rows=self.inner_rows,
@@ -1114,10 +1707,10 @@ class FullCalibrationManager:
         if points_uv.shape[0] < 20 or not bool(metrics.get("success", False)):
             # Fallback to built-in defaults if user settings are too strict.
             points_uv, mask, metrics = extract_horus_calibration_centerline(
-                frame,
+                work_frame,
                 roi_mask,
                 spectrum={},
-                reference_bgr=None,
+                reference_bgr=reference_bgr,
                 chessboard_corners=corners,
                 inner_cols=self.inner_cols,
                 inner_rows=self.inner_rows,
@@ -1137,7 +1730,7 @@ class FullCalibrationManager:
         biased_mask, biased_model = self._build_biased_locus_mask(
             points_uv=points_uv,
             roi_mask=roi_mask,
-            image_shape=frame.shape[:2],
+            image_shape=work_frame.shape[:2],
             line_width_px=line_width_px,
         )
         if biased_mask is not None and np.count_nonzero(biased_mask) > 20:
@@ -1373,17 +1966,8 @@ class FullCalibrationManager:
     def _remove_laser_debug_images(stem: str, out_dir: Optional[Path]) -> None:
         if out_dir is None:
             return
-        names = (
-            f"{stem}.png",
-            f"{stem}_stripe_only.png",
-            f"{stem}_removed_stripe.png",
-            f"{stem}_mask.png",
-            f"{stem}_overlay.png",
-        )
-        for name in names:
-            FullCalibrationManager._safe_unlink(out_dir / name)
-            FullCalibrationManager._safe_unlink(out_dir / "Line_Only_images" / name)
-            FullCalibrationManager._safe_unlink(out_dir / "Line_Stripped_images" / name)
+        FullCalibrationManager._safe_unlink(out_dir / "intensity_diff" / f"{stem}.png")
+        FullCalibrationManager._safe_unlink(out_dir / "laser_line_output" / f"{stem}.png")
 
     def _ensure_write_pool(self) -> ThreadPoolExecutor:
         if self._capture_write_pool is None:
@@ -1446,8 +2030,6 @@ class FullCalibrationManager:
         self._persist_capture_assets(image_path, frame, annotated_path, annotated)
         if stripe_mask is not None and self.laser_debug_dir is not None:
             self._save_laser_debug_image(frame, stripe_mask, overlay, stem, self.laser_debug_dir)
-            FullCalibrationManager._safe_unlink(out_dir / "Line_Masks" / name)
-            FullCalibrationManager._safe_unlink(out_dir / "Line_Overlay_images" / name)
 
     @staticmethod
     def _safe_unlink(path: Optional[Path]) -> None:

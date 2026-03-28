@@ -1,5 +1,6 @@
 import json
 import sys
+import time
 from dataclasses import dataclass
 from typing import Any, Optional, Tuple
 from urllib import error, parse, request
@@ -109,6 +110,7 @@ class CameraManager:
         if self._http_base_url is None:
             return RemoteCaptureResult(False, "HTTP camera API is not connected.", None)
 
+        started = time.monotonic()
         try:
             payload, headers = self._http_post_bytes(
                 f"{self._http_base_url}/capture",
@@ -125,7 +127,14 @@ class CameraManager:
             return RemoteCaptureResult(False, "Remote capture returned invalid JPEG payload.", None)
 
         capture_id = headers.get("X-Capture-Id", "?")
-        return RemoteCaptureResult(True, f"Remote capture #{capture_id} complete.", frame)
+        remote_ts = headers.get("X-Timestamp-Ms", "?")
+        resolution = headers.get("X-Resolution", "?")
+        elapsed_ms = int(round((time.monotonic() - started) * 1000.0))
+        return RemoteCaptureResult(
+            True,
+            f"Remote capture #{capture_id} complete in {elapsed_ms} ms (remote_ts={remote_ts}, resolution={resolution}).",
+            frame,
+        )
 
     def get_resolution(self) -> Tuple[int, int]:
         if self._capture is not None and self._capture.isOpened():
@@ -164,6 +173,29 @@ class CameraManager:
 
     def remote_apply_optics_profile(self, profile: dict[str, Any]) -> CameraControlResult:
         return self._post_control("apply-optics-profile", dict(profile))
+
+    def remote_capture_focus_reference(self) -> CameraControlResult:
+        return self._post_control_with_fallback(
+            primary="capture-focus-reference",
+            payload={},
+            fallback="capture-optics-profile",
+            fallback_payload={},
+        )
+
+    def remote_focus_point_lock(self, x_norm: float, y_norm: float) -> CameraControlResult:
+        payload = {
+            "x": min(1.0, max(0.0, float(x_norm))),
+            "y": min(1.0, max(0.0, float(y_norm))),
+        }
+        return self._post_control("focus-point-lock", payload)
+
+    def remote_apply_session_optics(self, profile: dict[str, Any]) -> CameraControlResult:
+        return self._post_control_with_fallback(
+            primary="apply-session-optics",
+            payload=dict(profile),
+            fallback="apply-optics-profile",
+            fallback_payload=dict(profile),
+        )
 
     def remote_set_exposure_offset(self, offset: float) -> CameraControlResult:
         return self._post_control("exposure", {"offset": float(offset)})

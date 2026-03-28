@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from multiprocessing import get_context
 from typing import Any, Callable, Optional
 
-from PySide6.QtCore import QObject, QRunnable, QThreadPool, QTimer, Signal
+from PySide6.QtCore import QObject, QRunnable, QThreadPool, QTimer, Qt, Signal
 
 
 class CancellationToken:
@@ -189,21 +189,21 @@ class TaskManager(QObject):
             self._io_tasks.pop(key, None)
 
         if on_started is not None:
-            signals.started.connect(on_started)
+            signals.started.connect(on_started, Qt.ConnectionType.QueuedConnection)
         if on_progress is not None:
-            signals.progress.connect(on_progress)
+            signals.progress.connect(on_progress, Qt.ConnectionType.QueuedConnection)
         if on_message is not None:
-            signals.message.connect(on_message)
+            signals.message.connect(on_message, Qt.ConnectionType.QueuedConnection)
         if on_result is not None:
-            signals.result.connect(on_result)
+            signals.result.connect(on_result, Qt.ConnectionType.QueuedConnection)
         if on_error is not None:
-            signals.error.connect(on_error)
+            signals.error.connect(on_error, Qt.ConnectionType.QueuedConnection)
         if on_cancelled is not None:
-            signals.cancelled.connect(on_cancelled)
+            signals.cancelled.connect(on_cancelled, Qt.ConnectionType.QueuedConnection)
         # Cleanup must run before user finished-callbacks so is_running(key) is accurate in UI refresh logic.
-        signals.finished.connect(_cleanup)
+        signals.finished.connect(_cleanup, Qt.ConnectionType.QueuedConnection)
         if on_finished is not None:
-            signals.finished.connect(on_finished)
+            signals.finished.connect(on_finished, Qt.ConnectionType.QueuedConnection)
 
         self._io_pool.start(worker)
         return handle
@@ -271,13 +271,13 @@ class TaskManager(QObject):
         if on_started is not None:
             on_started()
         if on_result is not None:
-            signals.result.connect(on_result)
+            signals.result.connect(on_result, Qt.ConnectionType.QueuedConnection)
         if on_error is not None:
-            signals.error.connect(on_error)
+            signals.error.connect(on_error, Qt.ConnectionType.QueuedConnection)
         if on_cancelled is not None:
-            signals.cancelled.connect(on_cancelled)
+            signals.cancelled.connect(on_cancelled, Qt.ConnectionType.QueuedConnection)
         if on_finished is not None:
-            signals.finished.connect(on_finished)
+            signals.finished.connect(on_finished, Qt.ConnectionType.QueuedConnection)
         return handle
 
     def shutdown(self) -> None:

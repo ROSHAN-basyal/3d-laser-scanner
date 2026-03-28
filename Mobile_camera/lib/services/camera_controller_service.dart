@@ -318,12 +318,26 @@ class CameraControllerService extends ChangeNotifier {
       throw StateError('Camera is not initialized.');
     }
     try {
-      await _native.autoFocusOnce();
+      await _native.autoFocusOnce(x: point.dx, y: point.dy);
       _focusMode = FocusMode.auto;
       await _refreshNativeStatus();
       notifyListeners();
     } catch (error) {
       throw StateError('AF once failed: $error');
+    }
+  }
+
+  Future<Map<String, dynamic>> focusAndLockAtPoint(Offset point) async {
+    if (!_cameraInitialized) {
+      return <String, dynamic>{'ok': false, 'message': 'Camera is not initialized.'};
+    }
+    try {
+      await autoFocusOnce(point: point);
+      final Map<String, dynamic> result = await _native.captureOpticsProfile();
+      await _refreshNativeStatus();
+      return result;
+    } catch (error) {
+      return <String, dynamic>{'ok': false, 'message': 'Focus point lock failed: $error'};
     }
   }
 
