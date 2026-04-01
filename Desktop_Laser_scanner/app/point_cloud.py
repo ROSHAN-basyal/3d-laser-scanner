@@ -14,6 +14,13 @@ import numpy as np
 from .centerline_from_wide_roi import centerline_from_roi, default_centerline_config
 from .laser_segmentation import HorusSegmentationConfig, segment_laser_line
 
+try:
+    import cupy as cp  # type: ignore[import-not-found]
+    from cupyx.scipy import ndimage as cupy_ndimage  # type: ignore[import-not-found]
+except Exception:  # noqa: BLE001
+    cp = None
+    cupy_ndimage = None
+
 
 ProgressFn = Callable[[int, int, str], None]
 
@@ -153,6 +160,7 @@ class PointCloudOptions:
     registration_max_points_per_frame: int = 144
     registration_search_factor: float = 2.5
     registration_min_improvement_mm: float = 0.25
+    prefer_gpu: bool = True
 
 
 @dataclass
@@ -161,6 +169,27 @@ class PointCloudResult:
     message: str
     outputs_dir: Optional[Path] = None
     report: Optional[dict[str, Any]] = None
+    partial_saved: bool = False
+
+
+_GPU_RUNTIME_CACHE: Optional[dict[str, Any]] = None
+
+
+def _release_gpu_memory() -> None:
+    if cp is None:
+        return
+    try:
+        cp.cuda.Stream.null.synchronize()
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        cp.get_default_memory_pool().free_all_blocks()
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        cp.get_default_pinned_memory_pool().free_all_blocks()
+    except Exception:  # noqa: BLE001
+        pass
 
 
 def discover_scan_json(selected_path: Path) -> Optional[Path]:
@@ -187,6 +216,61 @@ def load_scan_data(scan_json_path: Path) -> tuple[Optional[dict[str, Any]], str]
     return payload, ""
 
 
+def _gpu_runtime_info(force_refresh: bool = False) -> dict[str, Any]:
+    global _GPU_RUNTIME_CACHE
+    if _GPU_RUNTIME_CACHE is not None and not force_refresh:
+        return dict(_GPU_RUNTIME_CACHE)
+
+    requested = str(os.getenv("LSC_PC_GPU", "auto") or "auto").strip().lower()
+    info: dict[str, Any] = {
+        "requested": requested,
+        "backend": "cpu",
+        "available": False,
+        "used": False,
+        "reason": "gpu_disabled",
+    }
+    if requested in {"0", "off", "false", "cpu", "disable", "disabled"}:
+        _GPU_RUNTIME_CACHE = info
+        return dict(info)
+
+    if cp is not None and cupy_ndimage is not None:
+        try:
+            count = int(cp.cuda.runtime.getDeviceCount())
+            info["cuda_device_count"] = count
+            if count > 0:
+                props = cp.cuda.runtime.getDeviceProperties(0)
+                name = props.get("name", b"")
+                if isinstance(name, bytes):
+                    name = name.decode("utf-8", errors="ignore")
+                info.update(
+                    {
+                        "backend": "cupy_cuda",
+                        "available": True,
+                        "reason": "cupy_cuda_ready",
+                        "device_name": str(name),
+                    }
+                )
+                _GPU_RUNTIME_CACHE = info
+                return dict(info)
+            info["reason"] = "cupy_no_cuda_device"
+        except Exception as exc:  # noqa: BLE001
+            info["reason"] = f"cupy_unavailable: {exc}"
+    else:
+        info["reason"] = "cupy_not_installed"
+
+    if hasattr(cv2, "cuda"):
+        try:
+            cv_count = int(cv2.cuda.getCudaEnabledDeviceCount())
+            info["opencv_cuda_device_count"] = cv_count
+            if cv_count > 0 and not info["available"]:
+                info["reason"] = "opencv_cuda_detected_but_not_wired"
+        except Exception as exc:  # noqa: BLE001
+            info["opencv_cuda_error"] = str(exc)
+
+    _GPU_RUNTIME_CACHE = info
+    return dict(info)
+
+
 def resolve_frame_paths(scan_json_path: Path, frame_entry: dict[str, Any]) -> tuple[Optional[Path], Optional[Path]]:
     scan_dir = scan_json_path.parent
     images_dir = scan_dir / "images"
@@ -203,6 +287,15 @@ def resolve_frame_paths(scan_json_path: Path, frame_entry: dict[str, Any]) -> tu
         if guess.exists():
             off_path = guess
     return on_path, off_path
+
+
+def _next_partial_output_dir(scan_dir: Path) -> Path:
+    idx = 1
+    while True:
+        candidate = scan_dir / f"output{idx}"
+        if not candidate.exists():
+            return candidate
+        idx += 1
 
 
 def extract_stripe_points(
@@ -401,6 +494,34 @@ def _compute_intensity_difference_roi(
     config: StripeExtractionConfig,
     reference_bgr: Optional[np.ndarray],
 ) -> dict[str, Any]:
+    gpu_info = _gpu_runtime_info()
+    if gpu_info.get("backend") == "cupy_cuda" and gpu_info.get("available"):
+        gpu_result = _compute_intensity_difference_roi_cupy(
+            image_bgr=image_bgr,
+            roi_mask=roi_mask,
+            config=config,
+            reference_bgr=reference_bgr,
+        )
+        if gpu_result is not None:
+            gpu_result["gpu_backend"] = "cupy_cuda"
+            return gpu_result
+    result = _compute_intensity_difference_roi_cpu(
+        image_bgr=image_bgr,
+        roi_mask=roi_mask,
+        config=config,
+        reference_bgr=reference_bgr,
+    )
+    result["gpu_backend"] = "cpu"
+    return result
+
+
+def _compute_intensity_difference_roi_cpu(
+    *,
+    image_bgr: np.ndarray,
+    roi_mask: np.ndarray,
+    config: StripeExtractionConfig,
+    reference_bgr: Optional[np.ndarray],
+) -> dict[str, Any]:
     h, w = image_bgr.shape[:2]
     if reference_bgr is None or reference_bgr.shape != image_bgr.shape:
         zeros = np.zeros((h, w), dtype=np.uint8)
@@ -474,6 +595,104 @@ def _compute_intensity_difference_roi(
         "threshold": float(thr),
         "overlay": overlay,
     }
+
+
+def _compute_intensity_difference_roi_cupy(
+    *,
+    image_bgr: np.ndarray,
+    roi_mask: np.ndarray,
+    config: StripeExtractionConfig,
+    reference_bgr: Optional[np.ndarray],
+) -> Optional[dict[str, Any]]:
+    if cp is None or cupy_ndimage is None:
+        return None
+    h, w = image_bgr.shape[:2]
+    if reference_bgr is None or reference_bgr.shape != image_bgr.shape:
+        return None
+    try:
+        on = cp.asarray(image_bgr.astype(np.float32))
+        off = cp.asarray(reference_bgr.astype(np.float32))
+        roi_gpu = cp.asarray((roi_mask > 0).astype(cp.float32))
+
+        b_on = on[:, :, 0]
+        g_on = on[:, :, 1]
+        r_on = on[:, :, 2]
+        b_off = off[:, :, 0]
+        g_off = off[:, :, 1]
+        r_off = off[:, :, 2]
+
+        red_gain = cp.maximum(r_on - r_off, 0.0)
+        green_gain = cp.maximum(g_on - g_off, 0.0)
+        blue_gain = cp.maximum(b_on - b_off, 0.0)
+
+        gray_on = (0.114 * b_on) + (0.587 * g_on) + (0.299 * r_on)
+        gray_off = (0.114 * b_off) + (0.587 * g_off) + (0.299 * r_off)
+        gray_gain = cp.maximum(gray_on - gray_off, 0.0)
+
+        value_on = cp.max(on, axis=2)
+        value_off = cp.max(off, axis=2)
+        value_gain = cp.maximum(value_on - value_off, 0.0)
+
+        red_dom = cp.maximum(red_gain - cp.maximum(green_gain, blue_gain), 0.0)
+        diff_mix = (0.55 * red_dom) + (0.25 * red_gain) + (0.12 * gray_gain) + (0.08 * value_gain)
+        diff_mix = cupy_ndimage.gaussian_filter(diff_mix.astype(cp.float32), sigma=1.1, mode="nearest")
+        diff_mix = diff_mix * roi_gpu
+
+        roi_values = diff_mix[roi_gpu > 0]
+        if roi_values.size == 0 or float(cp.max(roi_values).get()) <= 0.0:
+            zeros = np.zeros((h, w), dtype=np.uint8)
+            return {
+                "difference_float": cp.asnumpy(diff_mix).astype(np.float32),
+                "difference_gray": zeros,
+                "candidate": zeros,
+                "difference_roi": zeros,
+                "threshold": 0.0,
+                "overlay": image_bgr.copy(),
+            }
+
+        percentile = float(np.clip(config.intensity_percentile, 82.0, 99.8))
+        thr = float(cp.percentile(roi_values, percentile).get())
+        thr = max(float(config.dual_red_diff_min), thr * float(np.clip(config.threshold_scale, 0.55, 1.35)))
+        red_ratio = red_gain / cp.maximum(cp.maximum(green_gain, blue_gain), 1.0)
+        candidate = (
+            (diff_mix >= thr)
+            & (red_gain >= max(6.0, float(config.dual_red_diff_min) * 0.7))
+            & (red_ratio >= max(1.01, 1.0 + float(config.dual_ratio_min)))
+            & (roi_gpu > 0)
+        ).astype(cp.uint8) * 255
+
+        diff_mix_np = cp.asnumpy(diff_mix).astype(np.float32)
+        candidate_np = cp.asnumpy(candidate).astype(np.uint8)
+        candidate_np = cv2.morphologyEx(candidate_np, cv2.MORPH_OPEN, np.ones((3, 3), dtype=np.uint8), iterations=1)
+        candidate_np = cv2.morphologyEx(candidate_np, cv2.MORPH_CLOSE, np.ones((5, 5), dtype=np.uint8), iterations=1)
+        candidate_np = cv2.dilate(candidate_np, np.ones((3, 3), dtype=np.uint8), iterations=max(1, int(config.seed_dilate_px // 2)))
+        diff_roi = _select_difference_roi_components(candidate_np, diff_mix_np, max(12, int(config.min_component_area // 3)))
+        diff_gray = cv2.normalize(diff_mix_np, None, 0, 255, cv2.NORM_MINMAX).astype(np.uint8)
+        overlay = image_bgr.copy()
+        contours, _ = cv2.findContours(diff_roi, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        if contours:
+            cv2.drawContours(overlay, contours, -1, (0, 255, 255), 1)
+        tint = overlay.copy()
+        tint[diff_roi > 0] = (0, 140, 255)
+        overlay = cv2.addWeighted(overlay, 0.84, tint, 0.16, 0.0)
+        return {
+            "difference_float": diff_mix_np,
+            "difference_gray": diff_gray,
+            "candidate": candidate_np,
+            "difference_roi": diff_roi,
+            "threshold": float(thr),
+            "overlay": overlay,
+        }
+    except Exception as exc:  # noqa: BLE001
+        if cp is not None:
+            oom_type = getattr(cp.cuda.memory, "OutOfMemoryError", None)
+            if oom_type is not None and isinstance(exc, oom_type):
+                _release_gpu_memory()
+                return None
+        _release_gpu_memory()
+        return None
+    finally:
+        _release_gpu_memory()
 
 
 def _select_difference_roi_components(mask: np.ndarray, score_map: np.ndarray, min_area: int) -> np.ndarray:
@@ -715,6 +934,8 @@ def generate_point_cloud(
     calibration_payload: dict[str, Any],
     options: PointCloudOptions,
     progress: Optional[ProgressFn] = None,
+    cancel_token: Optional[Any] = None,
+    partial_save_requested: Optional[Callable[[], bool]] = None,
 ) -> PointCloudResult:
     scan_data, scan_err = load_scan_data(scan_json_path)
     if scan_data is None:
@@ -722,6 +943,14 @@ def generate_point_cloud(
     frames = scan_data.get("frame_list") or []
     if not isinstance(frames, list) or not frames:
         return PointCloudResult(False, "scan.json has empty frame list.")
+
+    gpu_info = _gpu_runtime_info(force_refresh=True) if bool(getattr(options, "prefer_gpu", True)) else {
+        "requested": "disabled",
+        "backend": "cpu",
+        "available": False,
+        "used": False,
+        "reason": "disabled_by_option",
+    }
 
     camera_matrix, dist_coeffs, camera_err = _extract_camera(calibration_payload)
     if camera_matrix is None or dist_coeffs is None:
@@ -736,9 +965,9 @@ def generate_point_cloud(
         return PointCloudResult(False, f"Invalid calibration axis: {axis_err}")
 
     extraction_cfg = options.extraction_config
-    final_dir = scan_json_path.parent / "output_Point_cloud"
-    temp_dir = scan_json_path.parent / "output_Point_cloud__tmp"
-    stage_root = scan_json_path.parent / "output"
+    final_dir = scan_json_path.parent / "output"
+    temp_dir = scan_json_path.parent / "output__tmp"
+    stage_root = temp_dir
     stripe_stage_dir = stage_root / "Laser_strip_Images"
     removed_stage_dir = stage_root / "Removed_Laser_strips_Images"
     intensity_difference_dir = stage_root / "intensity_difference"
@@ -760,13 +989,37 @@ def generate_point_cloud(
     per_frame_points: list[int] = []
     frame_reports: list[dict[str, Any]] = []
     total = len(frames)
+    partial_requested = False
+    cancellation_requested = False
+
+    def _should_stop_partial() -> bool:
+        try:
+            return bool(partial_save_requested is not None and partial_save_requested())
+        except Exception:  # noqa: BLE001
+            return False
+
+    def _should_cancel() -> bool:
+        return bool(cancel_token is not None and getattr(cancel_token, "is_cancelled", False))
+
     workers = _resolve_worker_count(total, int(getattr(options, "max_workers", 0) or 0))
+    if gpu_info.get("backend") == "cupy_cuda" and gpu_info.get("available"):
+        workers = 1
     if progress is not None:
-        progress(0, total, f"Starting 3D calculation with {workers} worker(s) (bounded queue)...")
+        progress(
+            0,
+            total,
+            f"Starting 3D calculation with {workers} worker(s), gpu={gpu_info.get('backend', 'cpu')} ({gpu_info.get('reason', '-')})...",
+        )
 
     ordered_results: list[dict[str, Any]] = []
     if workers <= 1:
         for idx, frame_entry in enumerate(frames, start=1):
+            if _should_stop_partial():
+                partial_requested = True
+                break
+            if _should_cancel():
+                cancellation_requested = True
+                break
             result = _process_scan_frame(
                 idx=idx,
                 frame_entry=frame_entry,
@@ -793,36 +1046,58 @@ def generate_point_cloud(
     else:
         pending: dict[Any, int] = {}
         next_idx = 1
+        stop_submitting = False
 
         def _submit_one(executor: ThreadPoolExecutor, frame_idx: int) -> None:
             frame_entry = frames[frame_idx - 1]
-            fut = executor.submit(
-                _process_scan_frame,
-                idx=frame_idx,
-                frame_entry=frame_entry,
-                scan_json_path=scan_json_path,
-                extraction_cfg=extraction_cfg,
-                options=options,
-                camera_matrix=camera_matrix,
-                dist_coeffs=dist_coeffs,
-                laser_plane=laser_plane,
-                axis_point=axis_point,
-                axis_dir=axis_dir,
-                stripe_cache_dir=stripe_cache_dir,
-                stripe_stage_dir=stripe_stage_dir,
-                removed_stage_dir=removed_stage_dir,
-                intensity_difference_dir=intensity_difference_dir,
-                debug_dir=debug_dir if options.save_stripe_debug else None,
-            )
+            try:
+                fut = executor.submit(
+                    _process_scan_frame,
+                    idx=frame_idx,
+                    frame_entry=frame_entry,
+                    scan_json_path=scan_json_path,
+                    extraction_cfg=extraction_cfg,
+                    options=options,
+                    camera_matrix=camera_matrix,
+                    dist_coeffs=dist_coeffs,
+                    laser_plane=laser_plane,
+                    axis_point=axis_point,
+                    axis_dir=axis_dir,
+                    stripe_cache_dir=stripe_cache_dir,
+                    stripe_stage_dir=stripe_stage_dir,
+                    removed_stage_dir=removed_stage_dir,
+                    intensity_difference_dir=intensity_difference_dir,
+                    debug_dir=debug_dir if options.save_stripe_debug else None,
+                )
+            except RuntimeError as exc:
+                ordered_results.append(
+                    {
+                        "order": frame_idx,
+                        "status": "skipped",
+                        "report": {
+                            "frame_index": int(frame_entry.get("frame_index", frame_idx - 1)),
+                            "status": "skipped",
+                            "reason": f"frame submission failed: {exc}",
+                        },
+                        "points_world": None,
+                    }
+                )
+                return
             pending[fut] = frame_idx
 
         with ThreadPoolExecutor(max_workers=workers) as executor:
-            while next_idx <= total and len(pending) < workers:
+            while next_idx <= total and len(pending) < workers and not stop_submitting:
                 _submit_one(executor, next_idx)
                 next_idx += 1
 
             completed = 0
             while pending:
+                if _should_stop_partial():
+                    partial_requested = True
+                    stop_submitting = True
+                if _should_cancel():
+                    cancellation_requested = True
+                    stop_submitting = True
                 done, _ = wait(list(pending.keys()), return_when=FIRST_COMPLETED)
                 for fut in done:
                     completed += 1
@@ -848,9 +1123,15 @@ def generate_point_cloud(
                             msg = f"[{completed}/{total}] frame {idx} points={int(result['points_world'].shape[0])}"
                         progress(completed, total, msg)
 
-                    if next_idx <= total:
+                    if next_idx <= total and not stop_submitting:
                         _submit_one(executor, next_idx)
                         next_idx += 1
+
+            if not stop_submitting:
+                if _should_stop_partial():
+                    partial_requested = True
+                elif _should_cancel():
+                    cancellation_requested = True
 
     ordered_results.sort(key=lambda row: int(row.get("order", 0)))
     registration_info: dict[str, Any] = {"enabled": False, "applied_frames": 0}
@@ -872,6 +1153,10 @@ def generate_point_cloud(
 
     if not all_world_points:
         shutil.rmtree(temp_dir, ignore_errors=True)
+        if partial_requested:
+            return PointCloudResult(False, "Partial save requested, but no triangulated points were available yet.", partial_saved=False)
+        if cancellation_requested:
+            return PointCloudResult(False, "Point cloud computation cancelled before any valid points were triangulated.", partial_saved=False)
         return PointCloudResult(False, "No valid stripe points were triangulated.")
 
     points = np.vstack(all_world_points)
@@ -926,6 +1211,7 @@ def generate_point_cloud(
 
     report = {
         "frames_total": int(total),
+        "frames_processed": int(len(frame_reports)),
         "frames_ok": int(sum(1 for row in frame_reports if row.get("status") == "ok")),
         "frames_skipped": int(sum(1 for row in frame_reports if row.get("status") != "ok")),
         "points_per_frame": {
@@ -954,6 +1240,9 @@ def generate_point_cloud(
         },
         "extraction_config": extraction_cfg.to_dict(),
         "rotation_direction_flipped": bool(options.flip_rotation_direction),
+        "gpu_runtime": gpu_info,
+        "partial_saved": bool(partial_requested),
+        "cancelled": bool(cancellation_requested),
         "registration_refinement": registration_info,
         "axis_consistency": axis_consistency,
         "frame_reports": frame_reports,
@@ -966,15 +1255,28 @@ def generate_point_cloud(
             if file_path.is_file():
                 file_path.unlink(missing_ok=True)
 
-    if final_dir.exists():
-        shutil.rmtree(final_dir, ignore_errors=True)
-    try:
-        temp_dir.rename(final_dir)
-    except Exception:
-        shutil.rmtree(final_dir, ignore_errors=True)
-        shutil.move(str(temp_dir), str(final_dir))
+    if cancellation_requested and not partial_requested:
+        shutil.rmtree(temp_dir, ignore_errors=True)
+        return PointCloudResult(False, "Point cloud computation cancelled.", report=report, partial_saved=False)
 
-    return PointCloudResult(True, "Point cloud generated successfully.", outputs_dir=final_dir, report=report)
+    target_dir = _next_partial_output_dir(scan_json_path.parent) if partial_requested else final_dir
+    if target_dir.exists():
+        shutil.rmtree(target_dir, ignore_errors=True)
+    try:
+        temp_dir.rename(target_dir)
+    except Exception:
+        shutil.rmtree(target_dir, ignore_errors=True)
+        shutil.move(str(temp_dir), str(target_dir))
+
+    if partial_requested:
+        return PointCloudResult(
+            True,
+            f"Partial point cloud saved to {target_dir.name}.",
+            outputs_dir=target_dir,
+            report=report,
+            partial_saved=True,
+        )
+    return PointCloudResult(True, "Point cloud generated successfully.", outputs_dir=target_dir, report=report)
 
 
 def _sample_points_uniform(points: np.ndarray, max_points: int) -> np.ndarray:
@@ -1766,6 +2068,11 @@ def _normalize01(values: np.ndarray) -> np.ndarray:
 
 
 def _multiscale_ridge_response(source: np.ndarray, sigmas: tuple[float, ...]) -> np.ndarray:
+    gpu_info = _gpu_runtime_info()
+    if gpu_info.get("backend") == "cupy_cuda" and gpu_info.get("available"):
+        gpu_resp = _multiscale_ridge_response_cupy(source, sigmas)
+        if gpu_resp is not None:
+            return gpu_resp
     base = _normalize01(source)
     if base.size == 0:
         return base
@@ -1794,6 +2101,50 @@ def _multiscale_ridge_response(source: np.ndarray, sigmas: tuple[float, ...]) ->
         out = np.maximum(out, vessel.astype(np.float32))
     out = out * base
     return _normalize01(out)
+
+
+def _multiscale_ridge_response_cupy(source: np.ndarray, sigmas: tuple[float, ...]) -> Optional[np.ndarray]:
+    if cp is None or cupy_ndimage is None:
+        return None
+    try:
+        base = _normalize01(source)
+        if base.size == 0:
+            return base
+        work = cp.asarray(base.astype(np.float32))
+        out = cp.zeros_like(work, dtype=cp.float32)
+        eps = 1e-9
+        for sigma in sigmas:
+            sigma_f = float(sigma)
+            dxx = cupy_ndimage.gaussian_filter(work, sigma=sigma_f, order=(0, 2), mode="nearest") * (sigma_f * sigma_f)
+            dyy = cupy_ndimage.gaussian_filter(work, sigma=sigma_f, order=(2, 0), mode="nearest") * (sigma_f * sigma_f)
+            dxy = cupy_ndimage.gaussian_filter(work, sigma=sigma_f, order=(1, 1), mode="nearest") * (sigma_f * sigma_f)
+            trace = dxx + dyy
+            delta = cp.sqrt(cp.maximum((dxx - dyy) * (dxx - dyy) + 4.0 * dxy * dxy, 0.0))
+            l1 = 0.5 * (trace + delta)
+            l2 = 0.5 * (trace - delta)
+            swap = cp.abs(l1) > cp.abs(l2)
+            la = cp.where(swap, l2, l1)
+            lb = cp.where(swap, l1, l2)
+            beta = 0.55
+            s = cp.sqrt(la * la + lb * lb)
+            c = float(cp.percentile(s, 90.0).get()) + eps
+            rb = cp.abs(la) / (cp.abs(lb) + eps)
+            vessel = cp.exp(-(rb * rb) / (2.0 * beta * beta)) * (1.0 - cp.exp(-(s * s) / (2.0 * c * c)))
+            vessel = cp.where(lb > 0, 0.0, vessel)
+            out = cp.maximum(out, vessel.astype(cp.float32))
+        out = out * work
+        out_np = cp.asnumpy(out).astype(np.float32)
+        return _normalize01(out_np)
+    except Exception as exc:  # noqa: BLE001
+        if cp is not None:
+            oom_type = getattr(cp.cuda.memory, "OutOfMemoryError", None)
+            if oom_type is not None and isinstance(exc, oom_type):
+                _release_gpu_memory()
+                return None
+        _release_gpu_memory()
+        return None
+    finally:
+        _release_gpu_memory()
 
 
 def _steger_subpixel_points(

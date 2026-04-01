@@ -60,21 +60,21 @@ class IoWorker(QRunnable):
         self._locks = locks
 
     def run(self) -> None:
-        self._signals.started.emit()
+        self._safe_emit(self._signals.started)
         if self._token.is_cancelled:
-            self._signals.cancelled.emit()
-            self._signals.finished.emit()
+            self._safe_emit(self._signals.cancelled)
+            self._safe_emit(self._signals.finished)
             return
         try:
             result = self._invoke()
             if self._token.is_cancelled:
-                self._signals.cancelled.emit()
+                self._safe_emit(self._signals.cancelled)
             else:
-                self._signals.result.emit(result)
+                self._safe_emit(self._signals.result, result)
         except Exception as exc:  # noqa: BLE001
-            self._signals.error.emit(str(exc), traceback.format_exc())
+            self._safe_emit(self._signals.error, str(exc), traceback.format_exc())
         finally:
-            self._signals.finished.emit()
+            self._safe_emit(self._signals.finished)
 
     def _invoke(self) -> Any:
         for lock in self._locks:
@@ -95,15 +95,22 @@ class IoWorker(QRunnable):
         params = sig.parameters
         def _progress_proxy(*payload: Any) -> None:
             if len(payload) == 1:
-                self._signals.progress.emit(payload[0])
+                self._safe_emit(self._signals.progress, payload[0])
             else:
-                self._signals.progress.emit(tuple(payload))
+                self._safe_emit(self._signals.progress, tuple(payload))
         if "cancel_token" in params:
             kwargs["cancel_token"] = self._token
         if "progress_cb" in params:
             kwargs["progress_cb"] = _progress_proxy
         if "message_cb" in params:
-            kwargs["message_cb"] = self._signals.message.emit
+            kwargs["message_cb"] = lambda text: self._safe_emit(self._signals.message, text)
+
+    @staticmethod
+    def _safe_emit(signal: Signal, *args: Any) -> None:
+        try:
+            signal.emit(*args)
+        except RuntimeError:
+            return
 
 
 class TaskManager(QObject):

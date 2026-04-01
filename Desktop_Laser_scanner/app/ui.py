@@ -50,6 +50,12 @@ from .esp_thread import EspThreadClient
 from .point_cloud import (
     PointCloudOptions,
     StripeExtractionConfig,
+    _axis_radius_clip,
+    _extract_axis,
+    _extract_camera,
+    _extract_laser_plane,
+    _rotate_about_axis_points,
+    _stripe_pixels_to_points_cam,
     discover_scan_json,
     extract_stripe_points,
     generate_point_cloud,
@@ -357,6 +363,7 @@ class LaserScannerWindow(QMainWindow):
     calc_log_requested = Signal(str)
     esp_log_requested = Signal(str)
     scan_log_requested = Signal(str)
+    dynamic_log_requested = Signal(str)
 
     _DARK_THEME_QSS = """
     /* ── Global ──────────────────────────────────────────── */
@@ -723,6 +730,14 @@ class LaserScannerWindow(QMainWindow):
         self.calc_calibration_path: Optional[Path] = None
         self.calc_calibration_payload: Optional[dict[str, Any]] = None
         self.calc_log_lines: list[str] = []
+        self._pointcloud_partial_save_requested = threading.Event()
+        self.dynamic_abort_event = threading.Event()
+        self.dynamic_session_dir: Optional[Path] = None
+        self.dynamic_session_name: str = ""
+        self.dynamic_manifest: dict[str, Any] = {}
+        self.dynamic_manifest_path: Optional[Path] = None
+        self.dynamic_log_lines: list[str] = []
+        self.dynamic_lock_state: Optional[dict[str, Any]] = None
         self._ui_heartbeat_last = time.monotonic()
         self._ui_heartbeat_timer = QTimer(self)
         self._ui_heartbeat_timer.setInterval(500)
@@ -732,6 +747,7 @@ class LaserScannerWindow(QMainWindow):
         self.calc_log_requested.connect(self._append_calc_log_ui, Qt.ConnectionType.QueuedConnection)
         self.esp_log_requested.connect(self._append_esp_log_ui, Qt.ConnectionType.QueuedConnection)
         self.scan_log_requested.connect(self._append_scan_log_ui, Qt.ConnectionType.QueuedConnection)
+        self.dynamic_log_requested.connect(self._append_dynamic_log_ui, Qt.ConnectionType.QueuedConnection)
         self.esp_ports_timer = QTimer(self)
         self.esp_ports_timer.setInterval(1500)
         self.esp_ports_timer.timeout.connect(self._refresh_esp_ports)
@@ -806,6 +822,7 @@ class LaserScannerWindow(QMainWindow):
         self.tabs.addTab(self._as_scroll_tab(self._build_calibration_tab()), "Calibration")
         self.tabs.addTab(self._as_scroll_tab(self._build_esp_tab()), "ESP settings")
         self.tabs.addTab(self._as_scroll_tab(self._build_scan_tab()), "3D Scan")
+        self.tabs.addTab(self._as_scroll_tab(self._build_dynamic_scan_tab()), "Dynamic Scan")
         self.tabs.addTab(self._as_scroll_tab(self._build_calculation_tab()), "3D Calculation")
 
         splitter = QSplitter(Qt.Orientation.Horizontal)
@@ -1335,6 +1352,114 @@ class LaserScannerWindow(QMainWindow):
         layout.addWidget(self.scan_log, 1)
         return tab
 
+    def _build_dynamic_scan_tab(self) -> QWidget:
+        tab = QWidget()
+        layout = QVBoxLayout(tab)
+
+        load = QGroupBox("Full Calibration Required")
+        lf = QFormLayout(load)
+        self.dynamic_load_bundle_button = QPushButton("Load Full Calibration Output")
+        self.dynamic_bundle_status_banner = QLabel("No calibration loaded.")
+        self.dynamic_bundle_status_banner.setWordWrap(True)
+        self.dynamic_bundle_meta_label = QLabel("Dynamic scan uses the same FULL calibration bundle as 3D Scan.")
+        self.dynamic_bundle_meta_label.setWordWrap(True)
+        lf.addRow(self.dynamic_load_bundle_button)
+        lf.addRow(self.dynamic_bundle_status_banner)
+        lf.addRow(self.dynamic_bundle_meta_label)
+
+        setup = QGroupBox("Dynamic Scan Setup")
+        sf = QFormLayout(setup)
+        self.dynamic_total_rotation_deg_spin = QDoubleSpinBox()
+        self.dynamic_total_rotation_deg_spin.setRange(1.0, 3600.0)
+        self.dynamic_total_rotation_deg_spin.setValue(360.0)
+        self.dynamic_total_rotation_deg_spin.setSuffix(" deg")
+        self.dynamic_direction_combo = QComboBox()
+        self.dynamic_direction_combo.addItems(["CW (1)", "CCW (0)"])
+        self.dynamic_use_l1_checkbox = QCheckBox("Use Laser 1")
+        self.dynamic_use_l1_checkbox.setChecked(True)
+        self.dynamic_use_l2_checkbox = QCheckBox("Use Laser 2")
+        self.dynamic_stddev_threshold_spin = QSpinBox()
+        self.dynamic_stddev_threshold_spin.setRange(1, 50000)
+        self.dynamic_stddev_threshold_spin.setValue(80)
+        self.dynamic_stddev_threshold_spin.setSuffix(" pts")
+        self.dynamic_window_spin = QSpinBox()
+        self.dynamic_window_spin.setRange(3, 20)
+        self.dynamic_window_spin.setValue(5)
+        self.dynamic_medium_promote_spin = QSpinBox()
+        self.dynamic_medium_promote_spin.setRange(1, 100)
+        self.dynamic_medium_promote_spin.setValue(5)
+        self.dynamic_low_promote_spin = QSpinBox()
+        self.dynamic_low_promote_spin.setRange(2, 200)
+        self.dynamic_low_promote_spin.setValue(12)
+        self.dynamic_min_points_spin = QSpinBox()
+        self.dynamic_min_points_spin.setRange(1, 10000)
+        self.dynamic_min_points_spin.setValue(20)
+        self.dynamic_export_xyz_checkbox = QCheckBox("Export XYZ in addition to PLY")
+        self.dynamic_save_debug_checkbox = QCheckBox("Save stripe debug images")
+        self.dynamic_save_debug_checkbox.setChecked(True)
+        self.dynamic_voxel_mm_spin = QDoubleSpinBox()
+        self.dynamic_voxel_mm_spin.setRange(0.0, 5.0)
+        self.dynamic_voxel_mm_spin.setSingleStep(0.05)
+        self.dynamic_voxel_mm_spin.setValue(0.0)
+        self.dynamic_voxel_mm_spin.setSuffix(" mm")
+        self.dynamic_profile_plan_label = QLabel("Adaptive ladder: -")
+        self.dynamic_profile_plan_label.setWordWrap(True)
+        self.dynamic_extraction_ref_label = QLabel(
+            "Stripe extraction uses the current tuning from the 3D Calculation tab."
+        )
+        self.dynamic_extraction_ref_label.setWordWrap(True)
+        sf.addRow("Total rotation to capture", self.dynamic_total_rotation_deg_spin)
+        sf.addRow("Motor direction", self.dynamic_direction_combo)
+        sf.addRow(self.dynamic_use_l1_checkbox)
+        sf.addRow(self.dynamic_use_l2_checkbox)
+        sf.addRow("Stddev threshold", self.dynamic_stddev_threshold_spin)
+        sf.addRow("Lookback poses", self.dynamic_window_spin)
+        sf.addRow("Promote to medium after", self.dynamic_medium_promote_spin)
+        sf.addRow("Promote to low after", self.dynamic_low_promote_spin)
+        sf.addRow("Minimum points per pose", self.dynamic_min_points_spin)
+        sf.addRow("Voxel size", self.dynamic_voxel_mm_spin)
+        sf.addRow(self.dynamic_export_xyz_checkbox)
+        sf.addRow(self.dynamic_save_debug_checkbox)
+        sf.addRow(self.dynamic_profile_plan_label)
+        sf.addRow(self.dynamic_extraction_ref_label)
+
+        run = QGroupBox("Dynamic Scan Workflow")
+        rf = QFormLayout(run)
+        self.dynamic_lock_status_label = QLabel("Optics profile: -")
+        self.dynamic_start_button = QPushButton("Start Dynamic Scan")
+        self.dynamic_abort_button = QPushButton("Stop / Abort")
+        for btn in (self.dynamic_start_button, self.dynamic_abort_button):
+            btn.setFixedWidth(160)
+        row = QWidget()
+        rl = QHBoxLayout(row)
+        rl.setContentsMargins(0, 0, 0, 0)
+        rl.addWidget(self.dynamic_start_button)
+        rl.addWidget(self.dynamic_abort_button)
+        rl.addStretch(1)
+        self.dynamic_progress_label = QLabel("Progress: 0%")
+        self.dynamic_step_label = QLabel("Pose: 0")
+        self.dynamic_status_label = QLabel("Idle")
+        self.dynamic_profile_label = QLabel("Active profile: high")
+        self.dynamic_stats_label = QLabel("Adaptive stats: -")
+        self.dynamic_stats_label.setWordWrap(True)
+        rf.addRow(self.dynamic_lock_status_label)
+        rf.addRow(row)
+        rf.addRow(self.dynamic_progress_label)
+        rf.addRow(self.dynamic_step_label)
+        rf.addRow(self.dynamic_profile_label)
+        rf.addRow(self.dynamic_stats_label)
+        rf.addRow(self.dynamic_status_label)
+
+        self.dynamic_log = QPlainTextEdit()
+        self.dynamic_log.setReadOnly(True)
+        self.dynamic_log.setPlaceholderText("Dynamic scan and live point extraction log")
+
+        layout.addWidget(load)
+        layout.addWidget(setup)
+        layout.addWidget(run)
+        layout.addWidget(self.dynamic_log, 1)
+        return tab
+
     def _build_calculation_tab(self) -> QWidget:
         tab = QWidget()
         layout = QVBoxLayout(tab)
@@ -1422,6 +1547,7 @@ class LaserScannerWindow(QMainWindow):
         self.calc_voxel_mm_spin.setValue(0.0)
         self.calc_voxel_mm_spin.setSuffix(" mm")
         self.calc_compute_button = QPushButton("Compute Point Cloud")
+        self.calc_save_partial_button = QPushButton("Save Partial Output")
         self.calc_progress_label = QLabel("Progress: 0%")
         self.calc_compute_status = QLabel("Status: idle")
         self.calc_compute_status.setWordWrap(True)
@@ -1434,6 +1560,7 @@ class LaserScannerWindow(QMainWindow):
         cf.addRow(self.calc_delete_raw_checkbox)
         cf.addRow("Voxel size", self.calc_voxel_mm_spin)
         cf.addRow(self.calc_compute_button)
+        cf.addRow(self.calc_save_partial_button)
         cf.addRow(self.calc_progress_label)
         cf.addRow(self.calc_compute_status)
         cf.addRow(self.calc_log)
@@ -1537,12 +1664,20 @@ class LaserScannerWindow(QMainWindow):
         self.scan_resolution_combo.currentIndexChanged.connect(lambda _v: self._refresh_scan_setup_info())
         self.scan_rotation_deg_spin.valueChanged.connect(lambda _v: self._refresh_scan_setup_info())
         self.scan_step_test_button.clicked.connect(self._queue_scan_step_test)
+        self.dynamic_load_bundle_button.clicked.connect(self._load_scan_bundle)
+        self.dynamic_start_button.clicked.connect(self._start_dynamic_scan)
+        self.dynamic_abort_button.clicked.connect(self._abort_dynamic_scan)
+        self.dynamic_total_rotation_deg_spin.valueChanged.connect(lambda _v: self._refresh_dynamic_scan_setup_info())
+        self.dynamic_window_spin.valueChanged.connect(lambda _v: self._refresh_dynamic_scan_setup_info())
+        self.dynamic_medium_promote_spin.valueChanged.connect(lambda _v: self._refresh_dynamic_scan_setup_info())
+        self.dynamic_low_promote_spin.valueChanged.connect(lambda _v: self._refresh_dynamic_scan_setup_info())
 
         self.calc_scan_browse_button.clicked.connect(self._choose_calc_scan_dir)
         self.calc_scan_load_button.clicked.connect(self._load_calc_scan_dataset)
         self.calc_preview_button.clicked.connect(self._preview_stripe_extraction)
         self.calc_apply_config_button.clicked.connect(self._save_extraction_config_to_scan)
         self.calc_compute_button.clicked.connect(self._compute_point_cloud_from_loaded_scan)
+        self.calc_save_partial_button.clicked.connect(self._save_partial_point_cloud_output)
         self.tabs.currentChanged.connect(self._on_tab_changed)
 
     def _load_prefs(self) -> None:
@@ -1564,7 +1699,14 @@ class LaserScannerWindow(QMainWindow):
         scan_resolution = str(self.settings.value("scan_resolution", "medium") or "medium").strip().lower()
         idx = self.scan_resolution_combo.findData(scan_resolution)
         self.scan_resolution_combo.setCurrentIndex(idx if idx >= 0 else self.scan_resolution_combo.findData("medium"))
+        self.dynamic_total_rotation_deg_spin.setValue(float(self.settings.value("dynamic_rotation_deg", 360.0)))
+        self.dynamic_stddev_threshold_spin.setValue(int(self.settings.value("dynamic_stddev_threshold", 80)))
+        self.dynamic_window_spin.setValue(int(self.settings.value("dynamic_window", 5)))
+        self.dynamic_medium_promote_spin.setValue(int(self.settings.value("dynamic_promote_medium", 5)))
+        self.dynamic_low_promote_spin.setValue(int(self.settings.value("dynamic_promote_low", 12)))
+        self.dynamic_min_points_spin.setValue(int(self.settings.value("dynamic_min_points", 20)))
         self._refresh_scan_setup_info()
+        self._refresh_dynamic_scan_setup_info()
         self._loading_prefs = False
 
     def _save_prefs(self) -> None:
@@ -1578,6 +1720,12 @@ class LaserScannerWindow(QMainWindow):
         self.settings.setValue("axis_required_samples", int(self.axis_calib_required_samples_spin.value()))
         self.settings.setValue("scan_resolution", self._selected_scan_resolution_profile().key)
         self.settings.setValue("theme", self._theme_name)
+        self.settings.setValue("dynamic_rotation_deg", float(self.dynamic_total_rotation_deg_spin.value()))
+        self.settings.setValue("dynamic_stddev_threshold", int(self.dynamic_stddev_threshold_spin.value()))
+        self.settings.setValue("dynamic_window", int(self.dynamic_window_spin.value()))
+        self.settings.setValue("dynamic_promote_medium", int(self.dynamic_medium_promote_spin.value()))
+        self.settings.setValue("dynamic_promote_low", int(self.dynamic_low_promote_spin.value()))
+        self.settings.setValue("dynamic_min_points", int(self.dynamic_min_points_spin.value()))
         self.settings.sync()
 
     def _on_source_changed(self, value: str) -> None:
@@ -1856,6 +2004,7 @@ class LaserScannerWindow(QMainWindow):
         extraction_cfg = self._build_extraction_config_from_ui()
         self.calc_scan_data["extraction_config"] = extraction_cfg.to_dict()
         self.calc_scan_json_path.write_text(json.dumps(self.calc_scan_data, indent=2), encoding="utf-8")
+        self._pointcloud_partial_save_requested.clear()
 
         options = PointCloudOptions(
             extraction_config=extraction_cfg,
@@ -1871,6 +2020,8 @@ class LaserScannerWindow(QMainWindow):
                 scan_json_path=self.calc_scan_json_path or Path("."),
                 calibration_payload=self.calc_calibration_payload or {},
                 options=options,
+                cancel_token=cancel_token,
+                partial_save_requested=self._pointcloud_partial_save_requested.is_set,
                 progress=lambda done, total, message: (
                     progress_cb({"done": int(done), "total": int(total), "message": str(message)}) if progress_cb else None
                 ),
@@ -1880,6 +2031,7 @@ class LaserScannerWindow(QMainWindow):
                 "message": result.message,
                 "outputs_dir": str(result.outputs_dir) if result.outputs_dir else "",
                 "report": result.report or {},
+                "partial_saved": bool(getattr(result, "partial_saved", False)),
             }
 
         self.scan_mode = "pointcloud"
@@ -1904,17 +2056,31 @@ class LaserScannerWindow(QMainWindow):
         def _on_result(result: Any) -> None:
             if not isinstance(result, dict):
                 result = {"success": False, "message": "Invalid point cloud worker result."}
+            self._pointcloud_partial_save_requested.clear()
             self.scan_mode = "idle"
-            self.calc_compute_status.setText(
-                "Status: complete" if result.get("success") else "Status: failed"
-            )
+            if result.get("partial_saved"):
+                self.calc_compute_status.setText("Status: partial output saved")
+            else:
+                self.calc_compute_status.setText(
+                    "Status: complete" if result.get("success") else "Status: failed"
+                )
             self.statusBar().showMessage(str(result.get("message", "")), 6000)
             outputs_dir = str(result.get("outputs_dir", "") or "")
             report = result.get("report") if isinstance(result.get("report"), dict) else {}
-            if result.get("success") and outputs_dir:
-                self._append_calc_log(f"Point cloud outputs: {outputs_dir}")
+            if (result.get("success") or result.get("partial_saved")) and outputs_dir:
+                self._append_calc_log(
+                    f"{'Partial' if result.get('partial_saved') else 'Point cloud'} outputs: {outputs_dir}"
+                )
                 if isinstance(report, dict):
                     filt = report.get("filtering") if isinstance(report.get("filtering"), dict) else {}
+                    gpu = report.get("gpu_runtime") if isinstance(report.get("gpu_runtime"), dict) else {}
+                    if gpu:
+                        self._append_calc_log(
+                            "GPU runtime: "
+                            f"backend={gpu.get('backend', 'cpu')}, "
+                            f"available={'yes' if bool(gpu.get('available', False)) else 'no'}, "
+                            f"reason={gpu.get('reason', '-')}"
+                        )
                     reg = report.get("registration_refinement") if isinstance(report.get("registration_refinement"), dict) else {}
                     if reg:
                         self._append_calc_log(
@@ -1959,7 +2125,10 @@ class LaserScannerWindow(QMainWindow):
                             f"removed={int(bg.get('removed_points', 0))}, "
                             f"kept={int(bg.get('kept_points', 0))}"
                         )
-                self.calc_compute_status.setText(f"Status: done ({outputs_dir})")
+                if result.get("partial_saved"):
+                    self.calc_compute_status.setText(f"Status: partial saved ({outputs_dir})")
+                else:
+                    self.calc_compute_status.setText(f"Status: done ({outputs_dir})")
             else:
                 self._append_calc_log("Point cloud generation failed")
                 self.calc_compute_status.setText("Status: point cloud generation failed")
@@ -1967,6 +2136,7 @@ class LaserScannerWindow(QMainWindow):
             self._update_header()
 
         def _on_error(message: str, traceback_text: str) -> None:  # noqa: ARG001
+            self._pointcloud_partial_save_requested.clear()
             _on_result({"success": False, "message": f"Point cloud worker failed: {message}"})
 
         handle = self.task_manager.submit_io(
@@ -1976,24 +2146,48 @@ class LaserScannerWindow(QMainWindow):
             on_progress=_on_progress,
             on_result=_on_result,
             on_error=_on_error,
-            on_cancelled=lambda: _on_result({"success": False, "message": "Point cloud computation cancelled."}),
+            on_cancelled=lambda: _on_result(
+                {
+                    "success": False,
+                    "message": (
+                        "Partial save request handled."
+                        if self._pointcloud_partial_save_requested.is_set()
+                        else "Point cloud computation cancelled."
+                    ),
+                }
+            ),
             on_finished=self._refresh_controls,
         )
         if handle is None:
+            self._pointcloud_partial_save_requested.clear()
             self.scan_mode = "idle"
             self.statusBar().showMessage("Point cloud task is already running.", 3000)
             self._refresh_controls()
             self._update_header()
+
+    def _save_partial_point_cloud_output(self) -> None:
+        if self.scan_mode != "pointcloud":
+            self.statusBar().showMessage("Partial output is only available during point cloud computation.", 3000)
+            return
+        if self._pointcloud_partial_save_requested.is_set():
+            self.statusBar().showMessage("Partial output save already requested.", 2500)
+            return
+        self._pointcloud_partial_save_requested.set()
+        self.calc_compute_status.setText("Status: partial save requested...")
+        self._append_calc_log("Partial output requested. Finishing current frame batch and saving numbered output folder.")
+        self.statusBar().showMessage("Partial output requested. Please wait...", 3500)
+        self._refresh_controls()
 
     def _update_calc_controls(self) -> None:
         loaded_scan = self.calc_scan_json_path is not None and self.calc_scan_data is not None
         has_cal = False
         if isinstance(self.calc_calibration_payload, dict):
             has_cal, _, _ = self._validate_loaded_full_bundle(self.calc_calibration_payload)
-        busy = self.scan_mode in {"preflight", "scan", "pointcloud"}
+        busy = self.scan_mode in {"preflight", "scan", "pointcloud", "dynamicscan"}
         self.calc_preview_button.setEnabled(loaded_scan and not busy)
         self.calc_apply_config_button.setEnabled(loaded_scan and not busy)
         self.calc_compute_button.setEnabled(loaded_scan and has_cal and not busy)
+        self.calc_save_partial_button.setEnabled(self.scan_mode == "pointcloud" and not self._pointcloud_partial_save_requested.is_set())
 
     def _connect_camera(self) -> None:
         source = self.source_combo.currentText()
@@ -2446,6 +2640,22 @@ class LaserScannerWindow(QMainWindow):
             f"For {total_rotation_deg:.1f} deg, expected captures: {images_total} images."
         )
 
+    def _refresh_dynamic_scan_setup_info(self) -> None:
+        high = SCAN_RESOLUTION_PROFILES["high"]
+        medium = SCAN_RESOLUTION_PROFILES["medium"]
+        low = SCAN_RESOLUTION_PROFILES["low"]
+        window = int(self.dynamic_window_spin.value())
+        promote_medium = int(self.dynamic_medium_promote_spin.value())
+        promote_low = int(self.dynamic_low_promote_spin.value())
+        self.dynamic_profile_plan_label.setText(
+            "Adaptive ladder: "
+            f"{high.label} ({360.0 / high.positions_per_revolution:.4f} deg/pose) -> "
+            f"{medium.label} after {promote_medium} stable poses -> "
+            f"{low.label} after {promote_low} stable poses. "
+            f"Fallback to {high.label} when rolling stddev over {window} poses exceeds "
+            f"{int(self.dynamic_stddev_threshold_spin.value())} points."
+        )
+
     def _queue_scan_step_test(self) -> None:
         if self.scan_mode != "idle":
             self.statusBar().showMessage("Cannot run step test while scan/preflight is active.", 4000)
@@ -2506,7 +2716,7 @@ class LaserScannerWindow(QMainWindow):
     def _update_calibration_workflow_controls(self) -> None:
         connected = self.camera.is_connected
         esp_connected = self.esp.is_connected
-        scan_running = self.scan_mode in {"preflight", "scan"}
+        scan_running = self.scan_mode in {"preflight", "scan", "pointcloud", "locking", "dynamicscan"}
         pending = self._has_pending_calibration_jobs()
         pose_target = self._camera_required_samples()
         axis_target = max(8, pose_target)
@@ -3839,6 +4049,8 @@ class LaserScannerWindow(QMainWindow):
     def _update_scan_bundle_banner(self) -> None:
         if self.loaded_full_bundle is None:
             self.scan_bundle_status_banner.setText("No calibration loaded.")
+            if hasattr(self, "dynamic_bundle_status_banner"):
+                self.dynamic_bundle_status_banner.setText("No calibration loaded.")
             return
         if self.loaded_full_bundle_valid:
             if self.loaded_full_bundle_warnings:
@@ -3848,6 +4060,8 @@ class LaserScannerWindow(QMainWindow):
         else:
             text = f"Calibration invalid for scan: {self.loaded_full_bundle_block_reason}"
         self.scan_bundle_status_banner.setText(text)
+        if hasattr(self, "dynamic_bundle_status_banner"):
+            self.dynamic_bundle_status_banner.setText(text)
 
     def _revalidate_loaded_bundle(self) -> None:
         if self.loaded_full_bundle is None:
@@ -5338,6 +5552,656 @@ class LaserScannerWindow(QMainWindow):
     def _on_scan_task_finished(self) -> None:
         self._refresh_controls()
 
+    def _dynamic_start_block_reason(self) -> str:
+        if not self.camera.is_connected:
+            return "Connect camera first."
+        if not self.esp.is_connected:
+            return "Connect ESP first."
+        if self.loaded_full_bundle is None or self.loaded_full_bundle_path is None:
+            return "Load FULL calibration first."
+        if not self.loaded_full_bundle_valid:
+            return self.loaded_full_bundle_block_reason or "Loaded calibration is not valid."
+        if self.scan_mode != "idle":
+            return "Another scan or calculation is already running."
+        return ""
+
+    def _write_dynamic_manifest(self, payload: dict[str, Any]) -> None:
+        if self.dynamic_session_dir is None:
+            return
+        self.dynamic_manifest_path = self.dynamic_session_dir / "scan.json"
+        self.dynamic_manifest_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+        self.dynamic_manifest = payload
+
+    def _finalize_dynamic_manifest(
+        self,
+        *,
+        frame_entries: list[dict[str, Any]],
+        started_ms: int,
+        ended_ms: int,
+        completed_capture: bool,
+        profile_history: list[dict[str, Any]],
+        pose_metrics: list[dict[str, Any]],
+        message: str,
+        output_dir: str = "",
+    ) -> None:
+        if self.dynamic_session_dir is None:
+            return
+        payload = {
+            "session_name": self.dynamic_session_name,
+            "scan_started_ms": int(started_ms),
+            "scan_ended_ms": int(ended_ms),
+            "calibration_ref": {
+                "calibration_folder": self._build_scan_calibration_ref().get("calibration_folder", ""),
+                "calibration_json_path": self._build_scan_calibration_ref().get("calibration_json_path", ""),
+                "path": str(self.loaded_full_bundle_path) if self.loaded_full_bundle_path else "",
+            },
+            "scan_settings": {
+                "mode": "dynamic_scan",
+                "initial_resolution_key": "high",
+                "total_rotation_deg": float(self.dynamic_total_rotation_deg_spin.value()),
+                "direction": 1 if self.dynamic_direction_combo.currentIndex() == 0 else 0,
+                "laser_mode": (
+                    "both"
+                    if self.dynamic_use_l1_checkbox.isChecked() and self.dynamic_use_l2_checkbox.isChecked()
+                    else ("laser2" if self.dynamic_use_l2_checkbox.isChecked() else "laser1")
+                ),
+                "capture_laser_off_reference": True,
+                "stddev_threshold_points": int(self.dynamic_stddev_threshold_spin.value()),
+                "lookback_poses": int(self.dynamic_window_spin.value()),
+                "promote_medium_after": int(self.dynamic_medium_promote_spin.value()),
+                "promote_low_after": int(self.dynamic_low_promote_spin.value()),
+                "min_points_per_pose": int(self.dynamic_min_points_spin.value()),
+            },
+            "dynamic_scan": {
+                "profile_history": profile_history,
+                "pose_metrics": pose_metrics,
+            },
+            "frame_list": frame_entries,
+            "camera_lock_state": self.dynamic_lock_state,
+            "completed": bool(completed_capture),
+            "message": str(message),
+            "output_dir": str(output_dir or ""),
+            "extraction_config": self._build_extraction_config_from_ui().to_dict(),
+        }
+        self._write_dynamic_manifest(payload)
+
+    def _start_dynamic_scan(self) -> None:
+        self._refresh_loaded_scan_bundle_from_disk()
+        block_reason = self._dynamic_start_block_reason()
+        if block_reason:
+            self.statusBar().showMessage(block_reason, 4000)
+            return
+        if self.loaded_full_bundle_warnings:
+            warning_text = "Calibration warnings detected:\n- " + "\n- ".join(self.loaded_full_bundle_warnings)
+            warning_text += "\n\nProceed anyway?"
+            reply = QMessageBox.question(
+                self,
+                "Calibration Warnings",
+                warning_text,
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            if reply != QMessageBox.StandardButton.Yes:
+                self.statusBar().showMessage("Dynamic scan cancelled due to calibration warning.", 3500)
+                return
+
+        name, ok = QInputDialog.getText(self, "Dynamic Scan Session Name", "Enter dynamic scan folder name:")
+        if not ok:
+            return
+        valid, err, safe = validate_new_folder_name(scans_root(), name, "dynamic_scan_session")
+        if not valid:
+            QMessageBox.warning(self, "Name already exists", err)
+            return
+
+        scan_dir = scans_root() / safe
+        scan_dir.mkdir(parents=True, exist_ok=False)
+        (scan_dir / "images").mkdir(parents=True, exist_ok=True)
+        (scan_dir / "images" / "reference").mkdir(parents=True, exist_ok=True)
+        (scan_dir / "logs").mkdir(parents=True, exist_ok=True)
+        self.dynamic_session_dir = scan_dir
+        self.dynamic_session_name = safe
+        self.dynamic_manifest = {}
+        self.dynamic_manifest_path = None
+        self.dynamic_lock_state = None
+        self.dynamic_lock_status_label.setText("Optics profile: applying saved preset...")
+        self.dynamic_progress_label.setText("Progress: 0%")
+        self.dynamic_step_label.setText("Pose: 0")
+        self.dynamic_profile_label.setText("Active profile: High (16)")
+        self.dynamic_stats_label.setText("Adaptive stats: waiting for first processed poses")
+        self.dynamic_status_label.setText("Preparing dynamic scan...")
+        self.dynamic_abort_event.clear()
+        self.scan_mode = "dynamicscan"
+        self._set_preview_active(False)
+        self._write_dynamic_manifest(
+            {
+                "session_name": self.dynamic_session_name,
+                "created_at": datetime.now().astimezone().isoformat(timespec="seconds"),
+                "calibration_ref": self._build_scan_calibration_ref(),
+                "frame_list": [],
+                "completed": False,
+                "message": "Dynamic scan initialized.",
+                "dynamic_scan": {"profile_history": [], "pose_metrics": []},
+            }
+        )
+        self._append_dynamic_log("Dynamic scan initialized.")
+        self._refresh_controls()
+        self._update_header()
+
+        handle = self.task_manager.submit_io(
+            key="dynamic_scan_task",
+            fn=self._dynamic_scan_job,
+            lock_names=(),
+            on_message=self._append_dynamic_log,
+            on_progress=self._on_dynamic_scan_progress,
+            on_result=self._on_dynamic_scan_result,
+            on_error=lambda message, tb: self._on_dynamic_scan_error(message),
+            on_cancelled=lambda: self._on_dynamic_scan_cancelled("Dynamic scan cancelled."),
+            on_finished=self._on_dynamic_scan_finished,
+        )
+        if handle is None:
+            self.scan_mode = "idle"
+            self.dynamic_status_label.setText("Idle")
+            self.statusBar().showMessage("Dynamic scan task is already running.", 3000)
+            self._refresh_controls()
+            self._update_header()
+
+    def _abort_dynamic_scan(self) -> None:
+        if self.scan_mode != "dynamicscan":
+            return
+        reply = QMessageBox.warning(
+            self,
+            "Abort Dynamic Scan",
+            "Abort dynamic scan? Captured raw images will be kept, but the run will stop immediately.",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if reply != QMessageBox.StandardButton.Yes:
+            return
+        self.dynamic_abort_event.set()
+        self.task_manager.cancel("dynamic_scan_task")
+        self._append_dynamic_log("Abort requested.")
+
+    def _dynamic_scan_job(self, *, cancel_token=None, progress_cb=None, message_cb=None) -> dict[str, Any]:
+        if self.dynamic_session_dir is None:
+            return {"success": False, "message": "Dynamic session folder missing."}
+        if self.loaded_full_bundle is None:
+            return {"success": False, "message": "Full calibration is not loaded."}
+
+        started_ms = int(time.time() * 1000)
+        extraction_cfg = self._build_extraction_config_from_ui()
+        capture_total_rotation_deg = float(self.dynamic_total_rotation_deg_spin.value())
+        direction = 1 if self.dynamic_direction_combo.currentIndex() == 0 else 0
+        laser_mask = (1 if self.dynamic_use_l1_checkbox.isChecked() else 0) | (2 if self.dynamic_use_l2_checkbox.isChecked() else 0)
+        if laser_mask == 0:
+            laser_mask = 1
+        min_points = max(1, int(self.dynamic_min_points_spin.value()))
+        stddev_threshold = float(self.dynamic_stddev_threshold_spin.value())
+        lookback = max(3, int(self.dynamic_window_spin.value()))
+        promote_medium_after = max(1, int(self.dynamic_medium_promote_spin.value()))
+        promote_low_after = max(promote_medium_after, int(self.dynamic_low_promote_spin.value()))
+
+        camera_matrix, dist_coeffs, camera_err = _extract_camera(self.loaded_full_bundle)
+        if camera_matrix is None or dist_coeffs is None:
+            return {"success": False, "message": f"Invalid calibration camera: {camera_err}"}
+        laser_plane, laser_err = _extract_laser_plane(self.loaded_full_bundle)
+        if laser_plane is None:
+            return {"success": False, "message": f"Invalid calibration laser plane: {laser_err}"}
+        axis_point, axis_dir, axis_err = _extract_axis(self.loaded_full_bundle)
+        if axis_point is None or axis_dir is None:
+            return {"success": False, "message": f"Invalid calibration axis: {axis_err}"}
+
+        images_dir = self.dynamic_session_dir / "images"
+        ref_dir = images_dir / "reference"
+        fmt = self.image_format_combo.currentText().lower().strip() or "png"
+        frame_entries: list[dict[str, Any]] = []
+        profile_history: list[dict[str, Any]] = []
+        pose_metrics: list[dict[str, Any]] = []
+        stable_streak = 0
+        processed_counts: list[int] = []
+        active_profile_key = "high"
+        current_profile = SCAN_RESOLUTION_PROFILES[active_profile_key]
+        current_angle_deg = 0.0
+        pose_index = 0
+        current_microstep = -1
+
+        def _progress(payload: dict[str, Any]) -> None:
+            if progress_cb is not None:
+                progress_cb(payload)
+
+        def _log(text: str) -> None:
+            if message_cb is not None:
+                message_cb(text)
+
+        def _timed_esp(label: str, fn: Callable[[], EspResult]) -> EspResult:
+            started = time.monotonic()
+            _log(f"{label} started.")
+            res = fn()
+            elapsed_ms = int(round((time.monotonic() - started) * 1000.0))
+            _log(f"{label} {'OK' if res.success else 'ERR'} in {elapsed_ms} ms ({res.message})")
+            return res
+
+        def _capture_pose_metric(
+            on_img: np.ndarray,
+            off_img: Optional[np.ndarray],
+            angle_deg: float,
+        ) -> dict[str, Any]:
+            points_uv, _debug, metrics = extract_stripe_points(on_img, extraction_cfg, off_img)
+            if len(points_uv) < max(8, min_points):
+                relaxed = StripeExtractionConfig.from_dict(extraction_cfg.to_dict())
+                relaxed.threshold_scale = max(0.55, extraction_cfg.threshold_scale * 0.75)
+                relaxed.min_component_area = max(20, int(extraction_cfg.min_component_area * 0.5))
+                points_uv, _debug, metrics = extract_stripe_points(on_img, relaxed, off_img)
+                metrics["fallback_used"] = True
+            points_cam = _stripe_pixels_to_points_cam(
+                stripe_points=points_uv.astype(np.float64),
+                camera_matrix=camera_matrix,
+                dist_coeffs=dist_coeffs,
+                plane=laser_plane,
+            )
+            theta_rad = math.radians(float(angle_deg))
+            if direction == 1:
+                theta_rad = -theta_rad
+            points_world = _rotate_about_axis_points(points_cam, axis_point, axis_dir, theta_rad)
+            points_world = _axis_radius_clip(points_world, axis_point, axis_dir, 75.0)
+            return {
+                "points": int(points_world.shape[0]),
+                "metrics": metrics,
+            }
+
+        def _integrate_pose_metric(metric_payload: dict[str, Any], pose_idx: int, angle_deg: float) -> None:
+            nonlocal stable_streak, active_profile_key, current_profile
+            point_count = int(metric_payload.get("points", 0))
+            processed_counts.append(point_count)
+            window_values = processed_counts[-lookback:]
+            window_stddev = float(np.std(window_values)) if len(window_values) >= lookback else float("nan")
+            window_mean = float(np.mean(window_values)) if window_values else 0.0
+            enough_points = bool(window_values) and min(window_values) >= min_points
+            stable_now = len(window_values) >= lookback and enough_points and window_stddev <= stddev_threshold
+            stable_streak = stable_streak + 1 if stable_now else 0
+            next_profile_key = "high"
+            if stable_streak >= promote_low_after:
+                next_profile_key = "low"
+            elif stable_streak >= promote_medium_after:
+                next_profile_key = "medium"
+            if not stable_now and len(window_values) >= lookback:
+                next_profile_key = "high"
+
+            metrics_row = {
+                "pose_index": int(pose_idx),
+                "angle_deg": float(angle_deg),
+                "points": int(point_count),
+                "window_stddev": None if math.isnan(window_stddev) else float(window_stddev),
+                "window_mean": float(window_mean),
+                "stable_streak": int(stable_streak),
+                "profile_after_pose": next_profile_key,
+            }
+            pose_metrics.append(metrics_row)
+            _log(
+                "Pose analysis "
+                f"{pose_idx + 1}: points={point_count}, "
+                f"window_stddev={'-' if math.isnan(window_stddev) else f'{window_stddev:.2f}'}, "
+                f"stable_streak={stable_streak}, next_profile={next_profile_key}"
+            )
+            _progress(
+                {
+                    "phase": "capture",
+                    "angle_deg": float(angle_deg),
+                    "pose_index": int(pose_idx) + 1,
+                    "profile_key": next_profile_key,
+                    "point_count": int(point_count),
+                    "window_stddev": None if math.isnan(window_stddev) else float(window_stddev),
+                    "stable_streak": int(stable_streak),
+                    "capture_fraction": min(1.0, float(angle_deg) / max(1e-6, capture_total_rotation_deg)),
+                }
+            )
+            active_profile_key = next_profile_key
+            current_profile = SCAN_RESOLUTION_PROFILES[active_profile_key]
+
+        quick_metric_future = None
+        quick_metric_meta: tuple[int, float] | None = None
+        try:
+            _log("Dynamic scan started.")
+            if self.pending_scan_camera_preset is not None and self.camera.uses_http_api:
+                preset_res = self.camera.remote_apply_preset_values(dict(self.pending_scan_camera_preset))
+                if not preset_res.success:
+                    return {"success": False, "message": f"Failed to apply saved camera preset: {preset_res.message}"}
+                ok, status, status_msg = self.camera.get_remote_status()
+                if ok and status is not None:
+                    self.dynamic_lock_state = status
+                else:
+                    _log(f"Remote status after preset apply unavailable: {status_msg}")
+            elif not self.camera.uses_http_api:
+                lock_res = self.camera.set_autofocus_lock(True)
+                self.dynamic_lock_state = {"focus": {"locked": bool(lock_res.success)}}
+
+            microstep_res = _timed_esp(
+                f"Dynamic scan: set microstep={current_profile.microstep}",
+                lambda: self.esp.set_microstep(current_profile.microstep),
+            )
+            if not microstep_res.success:
+                return {"success": False, "message": microstep_res.message}
+            current_microstep = current_profile.microstep
+            enable_res = _timed_esp("Dynamic scan: enable motor", lambda: self.esp.enable_motor(True))
+            if not enable_res.success:
+                return {"success": False, "message": enable_res.message}
+            wake_res = _timed_esp("Dynamic scan: wake motor", lambda: self.esp.sleep_motor(False))
+            if not wake_res.success:
+                return {"success": False, "message": wake_res.message}
+
+            with ThreadPoolExecutor(max_workers=1, thread_name_prefix="dynamic-metric") as metric_pool:
+                while True:
+                    if self.dynamic_abort_event.is_set() or (cancel_token is not None and cancel_token.is_cancelled):
+                        return {
+                            "success": False,
+                            "message": "Dynamic scan aborted.",
+                            "frames": frame_entries,
+                            "profile_history": profile_history,
+                            "pose_metrics": pose_metrics,
+                            "started_ms": started_ms,
+                            "ended_ms": int(time.time() * 1000),
+                        }
+
+                    _log(f"Pose {pose_index + 1}: capture at {current_angle_deg:.4f} deg using {current_profile.label}.")
+                    ok_off, off_frame, off_msg = self._capture_frame_raw_retry(
+                        retries=3,
+                        backoff_sec=0.2,
+                        trace_label=f"Dynamic pose {pose_index + 1} laser-OFF capture",
+                        trace_cb=message_cb,
+                    )
+                    if not ok_off or off_frame is None:
+                        return {
+                            "success": False,
+                            "message": f"Laser-off capture failed: {off_msg}",
+                            "frames": frame_entries,
+                            "profile_history": profile_history,
+                            "pose_metrics": pose_metrics,
+                            "started_ms": started_ms,
+                            "ended_ms": int(time.time() * 1000),
+                        }
+
+                    laser_on = _timed_esp(
+                        f"Dynamic pose {pose_index + 1}: lasers ON mask={laser_mask}",
+                        lambda: self.esp.lasers(laser_mask, True),
+                    )
+                    if not laser_on.success:
+                        return {
+                            "success": False,
+                            "message": laser_on.message,
+                            "frames": frame_entries,
+                            "profile_history": profile_history,
+                            "pose_metrics": pose_metrics,
+                            "started_ms": started_ms,
+                            "ended_ms": int(time.time() * 1000),
+                        }
+
+                    ok_on, on_frame, on_msg = self._capture_frame_raw_retry(
+                        retries=3,
+                        backoff_sec=0.25,
+                        trace_label=f"Dynamic pose {pose_index + 1} laser-ON capture",
+                        trace_cb=message_cb,
+                    )
+                    _timed_esp(
+                        f"Dynamic pose {pose_index + 1}: lasers OFF mask={laser_mask}",
+                        lambda: self.esp.lasers(laser_mask, False),
+                    )
+                    if not ok_on or on_frame is None:
+                        return {
+                            "success": False,
+                            "message": on_msg,
+                            "frames": frame_entries,
+                            "profile_history": profile_history,
+                            "pose_metrics": pose_metrics,
+                            "started_ms": started_ms,
+                            "ended_ms": int(time.time() * 1000),
+                        }
+
+                    on_frame_oriented = self._oriented(on_frame)
+                    off_frame_oriented = self._oriented(off_frame)
+                    on_name = f"frame_{pose_index:06d}.{fmt}"
+                    off_name = f"frame_{pose_index:06d}_off.{fmt}"
+                    on_path = images_dir / on_name
+                    off_path = ref_dir / off_name
+                    if not cv2.imwrite(str(on_path), on_frame_oriented):
+                        return {"success": False, "message": f"Failed to save {on_path.name}"}
+                    if not cv2.imwrite(str(off_path), off_frame_oriented):
+                        return {"success": False, "message": f"Failed to save {off_path.name}"}
+
+                    frame_entries.append(
+                        {
+                            "frame_index": int(pose_index),
+                            "filename": on_name,
+                            "laser_on_filename": on_name,
+                            "laser_off_filename": str(Path("reference") / off_name).replace("\\", "/"),
+                            "angle_deg": float(current_angle_deg),
+                            "timestamp_ms": int(time.time() * 1000),
+                        }
+                    )
+                    profile_history.append(
+                        {
+                            "pose_index": int(pose_index),
+                            "angle_deg": float(current_angle_deg),
+                            "profile_key": current_profile.key,
+                            "profile_label": current_profile.label,
+                            "microstep": int(current_profile.microstep),
+                            "deg_per_pose": float(360.0 / current_profile.positions_per_revolution),
+                        }
+                    )
+
+                    prev_future = quick_metric_future
+                    prev_meta = quick_metric_meta
+                    quick_metric_future = metric_pool.submit(
+                        _capture_pose_metric,
+                        on_frame_oriented.copy(),
+                        off_frame_oriented.copy(),
+                        float(current_angle_deg),
+                    )
+                    quick_metric_meta = (int(pose_index), float(current_angle_deg))
+                    if prev_future is not None and prev_meta is not None:
+                        metric_payload = prev_future.result()
+                        _integrate_pose_metric(metric_payload, prev_meta[0], prev_meta[1])
+
+                    if current_angle_deg >= (capture_total_rotation_deg - 1e-9):
+                        break
+
+                    remaining_deg = max(0.0, capture_total_rotation_deg - current_angle_deg)
+                    if remaining_deg < (360.0 / SCAN_RESOLUTION_PROFILES["medium"].positions_per_revolution):
+                        if active_profile_key != "high":
+                            active_profile_key = "high"
+                            current_profile = SCAN_RESOLUTION_PROFILES["high"]
+                            _log("Adaptive scan: forcing High resolution near final angle for finer closing steps.")
+
+                    if current_profile.microstep != current_microstep:
+                        microstep_res = _timed_esp(
+                            f"Dynamic scan: switch microstep={current_profile.microstep}",
+                            lambda: self.esp.set_microstep(current_profile.microstep),
+                        )
+                        if not microstep_res.success:
+                            return {"success": False, "message": microstep_res.message}
+                        current_microstep = current_profile.microstep
+
+                    dir_res = _timed_esp(
+                        f"Dynamic pose {pose_index + 2}: set direction={direction}",
+                        lambda: self.esp.set_dir(direction),
+                    )
+                    if not dir_res.success:
+                        return {"success": False, "message": dir_res.message}
+                    step_res = _timed_esp(
+                        f"Dynamic pose {pose_index + 2}: motor step count=1",
+                        lambda: self.esp.step(1, current_profile.pulse_us, current_profile.settle_ms),
+                    )
+                    if not step_res.success:
+                        return {"success": False, "message": step_res.message}
+
+                    current_angle_deg += 360.0 / current_profile.positions_per_revolution
+                    pose_index += 1
+
+                if quick_metric_future is not None and quick_metric_meta is not None:
+                    metric_payload = quick_metric_future.result()
+                    _integrate_pose_metric(metric_payload, quick_metric_meta[0], quick_metric_meta[1])
+                    quick_metric_future = None
+                    quick_metric_meta = None
+
+                ended_capture_ms = int(time.time() * 1000)
+                self._finalize_dynamic_manifest(
+                    frame_entries=frame_entries,
+                    started_ms=started_ms,
+                    ended_ms=ended_capture_ms,
+                    completed_capture=True,
+                    profile_history=profile_history,
+                    pose_metrics=pose_metrics,
+                    message="Dynamic scan capture finished. Starting automatic point-cloud calculation.",
+                )
+
+                _progress(
+                    {
+                        "phase": "calc",
+                        "calc_pct": 0,
+                        "pose_index": len(frame_entries),
+                        "profile_key": active_profile_key,
+                        "point_count": pose_metrics[-1]["points"] if pose_metrics else 0,
+                        "window_stddev": pose_metrics[-1]["window_stddev"] if pose_metrics else None,
+                        "stable_streak": pose_metrics[-1]["stable_streak"] if pose_metrics else 0,
+                    }
+                )
+                _log("Dynamic capture complete. Starting automatic point-cloud generation...")
+
+                result = generate_point_cloud(
+                    scan_json_path=self.dynamic_manifest_path or (self.dynamic_session_dir / "scan.json"),
+                    calibration_payload=self.loaded_full_bundle,
+                    options=PointCloudOptions(
+                        extraction_config=extraction_cfg,
+                        export_xyz=self.dynamic_export_xyz_checkbox.isChecked(),
+                        save_stripe_debug=self.dynamic_save_debug_checkbox.isChecked(),
+                        voxel_size_mm=float(self.dynamic_voxel_mm_spin.value()),
+                        flip_rotation_direction=(direction == 0),
+                    ),
+                    cancel_token=cancel_token,
+                    progress=(
+                        lambda done, total, message: _progress(
+                            {
+                                "phase": "calc",
+                                "calc_pct": int(round((done / max(1, total)) * 100.0)),
+                                "calc_message": str(message),
+                                "pose_index": len(frame_entries),
+                                "profile_key": active_profile_key,
+                                "point_count": pose_metrics[-1]["points"] if pose_metrics else 0,
+                                "window_stddev": pose_metrics[-1]["window_stddev"] if pose_metrics else None,
+                                "stable_streak": pose_metrics[-1]["stable_streak"] if pose_metrics else 0,
+                            }
+                        )
+                    ),
+                )
+                ended_ms = int(time.time() * 1000)
+                self._finalize_dynamic_manifest(
+                    frame_entries=frame_entries,
+                    started_ms=started_ms,
+                    ended_ms=ended_ms,
+                    completed_capture=True,
+                    profile_history=profile_history,
+                    pose_metrics=pose_metrics,
+                    message=result.message,
+                    output_dir=str(result.outputs_dir or ""),
+                )
+                return {
+                    "success": bool(result.success),
+                    "message": str(result.message),
+                    "frames": frame_entries,
+                    "profile_history": profile_history,
+                    "pose_metrics": pose_metrics,
+                    "outputs_dir": str(result.outputs_dir) if result.outputs_dir else "",
+                    "report": result.report or {},
+                    "started_ms": started_ms,
+                    "ended_ms": ended_ms,
+                }
+        finally:
+            try:
+                self.esp.lasers(3, False)
+            except Exception:
+                pass
+            try:
+                self.esp.enable_motor(False)
+            except Exception:
+                pass
+
+    def _on_dynamic_scan_progress(self, payload: Any) -> None:
+        if not isinstance(payload, dict):
+            return
+        phase = str(payload.get("phase", "capture") or "capture")
+        profile_key = str(payload.get("profile_key", "high") or "high")
+        profile = SCAN_RESOLUTION_PROFILES.get(profile_key, SCAN_RESOLUTION_PROFILES["high"])
+        self.dynamic_profile_label.setText(f"Active profile: {profile.label}")
+        point_count = int(payload.get("point_count", 0) or 0)
+        stable_streak = int(payload.get("stable_streak", 0) or 0)
+        window_stddev = payload.get("window_stddev")
+        stddev_text = "-" if window_stddev in (None, "") else f"{float(window_stddev):.2f}"
+        self.dynamic_stats_label.setText(
+            f"Adaptive stats: last_points={point_count}, rolling_stddev={stddev_text}, stable_streak={stable_streak}"
+        )
+        if phase == "calc":
+            calc_pct = int(payload.get("calc_pct", 0) or 0)
+            self.dynamic_progress_label.setText(f"Progress: {60 + int(round(calc_pct * 0.4))}%")
+            self.dynamic_status_label.setText(str(payload.get("calc_message", "Computing point cloud...")))
+            return
+
+        capture_fraction = float(payload.get("capture_fraction", 0.0) or 0.0)
+        self.dynamic_progress_label.setText(f"Progress: {int(round(capture_fraction * 60.0))}%")
+        self.dynamic_step_label.setText(
+            f"Pose: {int(payload.get('pose_index', 0) or 0)} @ {float(payload.get('angle_deg', 0.0) or 0.0):.4f} deg"
+        )
+        self.dynamic_status_label.setText("Capturing and adapting scan step size...")
+
+    def _on_dynamic_scan_result(self, result: Any) -> None:
+        if not isinstance(result, dict):
+            result = {"success": False, "message": "Invalid dynamic scan result."}
+        self.scan_mode = "idle"
+        self.dynamic_status_label.setText("Completed" if result.get("success") else "Failed/Aborted")
+        self.statusBar().showMessage(str(result.get("message", "")), 6000)
+        outputs_dir = str(result.get("outputs_dir", "") or "")
+        if outputs_dir:
+            self._append_dynamic_log(f"Dynamic scan outputs: {outputs_dir}")
+        report = result.get("report") if isinstance(result.get("report"), dict) else {}
+        if report:
+            gpu = report.get("gpu_runtime") if isinstance(report.get("gpu_runtime"), dict) else {}
+            if gpu:
+                self._append_dynamic_log(
+                    "Point cloud runtime: "
+                    f"backend={gpu.get('backend', 'cpu')}, "
+                    f"available={'yes' if bool(gpu.get('available', False)) else 'no'}, "
+                    f"reason={gpu.get('reason', '-')}"
+                )
+        if self.dynamic_lock_state:
+            self.dynamic_lock_status_label.setText(self._format_lock_state(self.dynamic_lock_state))
+        else:
+            self.dynamic_lock_status_label.setText("Optics profile: saved preset applied")
+        self._set_preview_active(True)
+        self._refresh_controls()
+        self._update_header()
+
+    def _on_dynamic_scan_error(self, message: str) -> None:
+        try:
+            if self.esp.is_connected:
+                self.esp.lasers(3, False)
+                self.esp.enable_motor(False)
+        except Exception:
+            pass
+        self.scan_mode = "idle"
+        self.dynamic_status_label.setText("Failed/Aborted")
+        self.statusBar().showMessage(f"Dynamic scan failed: {message}", 6000)
+        self._set_preview_active(True)
+        self._refresh_controls()
+        self._update_header()
+
+    def _on_dynamic_scan_cancelled(self, message: str) -> None:
+        self.scan_mode = "idle"
+        self.dynamic_status_label.setText("Cancelled")
+        self.statusBar().showMessage(message, 4000)
+        self._set_preview_active(True)
+        self._refresh_controls()
+        self._update_header()
+
+    def _on_dynamic_scan_finished(self) -> None:
+        self._refresh_controls()
+
     def _append_esp_log(self, text: str) -> None:
         if QThread.currentThread() is not self.thread():
             self.esp_log_requested.emit(text)
@@ -5363,6 +6227,19 @@ class LaserScannerWindow(QMainWindow):
         self.scan_log_lines = self.scan_log_lines[-200:]
         self._set_log_text(self.scan_log, "\n".join(self.scan_log_lines), auto_scroll=True)
         self._append_master_log_ui("SCAN", text)
+
+    def _append_dynamic_log(self, text: str) -> None:
+        if QThread.currentThread() is not self.thread():
+            self.dynamic_log_requested.emit(text)
+            return
+        self._append_dynamic_log_ui(text)
+
+    def _append_dynamic_log_ui(self, text: str) -> None:
+        stamp = time.strftime("%H:%M:%S")
+        self.dynamic_log_lines.append(f"[{stamp}] {text}")
+        self.dynamic_log_lines = self.dynamic_log_lines[-300:]
+        self._set_log_text(self.dynamic_log, "\n".join(self.dynamic_log_lines), auto_scroll=True)
+        self._append_master_log_ui("DSCAN", text)
 
     def _camera_identity(self) -> dict[str, Any]:
         if self.last_frame is not None:
@@ -5424,7 +6301,7 @@ class LaserScannerWindow(QMainWindow):
             return
         if self.task_manager.is_running("calibration_task"):
             return
-        if self._calibration_pipeline_depth() > 0 or self.scan_mode in {"preflight", "locking", "scan"}:
+        if self._calibration_pipeline_depth() > 0 or self.scan_mode in {"preflight", "locking", "scan", "dynamicscan"}:
             return
         if self.task_manager.is_running("preview_frame"):
             return
@@ -5507,9 +6384,10 @@ class LaserScannerWindow(QMainWindow):
         connected = self.camera.is_connected
         esp_connected = self.esp.is_connected
         scan_running = (
-            self.scan_mode in {"preflight", "scan", "pointcloud", "locking"}
+            self.scan_mode in {"preflight", "scan", "pointcloud", "locking", "dynamicscan"}
             or self.task_manager.is_running("scan_preflight_task")
             or self.task_manager.is_running("scan_run_task")
+            or self.task_manager.is_running("dynamic_scan_task")
         )
         camera_busy = any(
             self.task_manager.is_running(key)
@@ -5551,7 +6429,10 @@ class LaserScannerWindow(QMainWindow):
             w.setEnabled(remote and connected and not scan_running and not camera_busy)
         block_reason = self._scan_start_block_reason()
         self.scan_start_button.setEnabled(not bool(block_reason))
-        self.scan_abort_button.setEnabled(scan_running)
+        self.scan_abort_button.setEnabled(self.scan_mode in {"preflight", "scan", "locking"})
+        dynamic_block_reason = self._dynamic_start_block_reason()
+        self.dynamic_start_button.setEnabled(not bool(dynamic_block_reason))
+        self.dynamic_abort_button.setEnabled(self.scan_mode == "dynamicscan")
         self.esp_connect_button.setEnabled(not esp_connected and not scan_running and not esp_connect_busy)
         self.esp_disconnect_button.setEnabled(esp_connected and not esp_connect_busy)
         self.esp_status_button.setEnabled(esp_manual_ready)
@@ -5573,6 +6454,9 @@ class LaserScannerWindow(QMainWindow):
         self.esp_full_test_button.setEnabled(esp_manual_ready)
         if self.scan_mode == "idle":
             self.scan_status_label.setText("Ready" if not block_reason else f"Blocked: {block_reason}")
+            self.dynamic_status_label.setText(
+                "Ready" if not dynamic_block_reason else f"Blocked: {dynamic_block_reason}"
+            )
         self._update_calibration_workflow_controls()
         self._update_scan_bundle_banner()
         self._update_calc_controls()
@@ -5612,9 +6496,11 @@ class LaserScannerWindow(QMainWindow):
     def closeEvent(self, event: QCloseEvent) -> None:  # noqa: N802
         self._save_prefs()
         self.scan_abort_event.set()
+        self.dynamic_abort_event.set()
         self.task_manager.cancel("scan_preflight_task")
         self.task_manager.cancel("scan_run_task")
         self.task_manager.cancel("pointcloud_task")
+        self.task_manager.cancel("dynamic_scan_task")
         self.task_manager.cancel("calibration_task")
         self.task_manager.cancel("esp_cmd")
         self.frame_timer.stop()
